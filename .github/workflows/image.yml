@@ -1,0 +1,172 @@
+name: Assemble Switch v2 test image
+on:
+  workflow_dispatch:
+    inputs:
+      ipados:
+        description: iPadOS version to build
+        type: choice
+        options: ['17', '27']
+        default: '17'
+      shader_depth:
+        description: Shader precompilation depth (corpus is faster)
+        type: choice
+        options: [corpus, deep]
+        default: corpus
+      raw_shader_pack:
+        description: Precompile the full GPU pipeline pack (takes significantly longer)
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  image:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the Iowa candidate
+        env:
+          RAW_SHADER_PACK: ${{ inputs.raw_shader_pack }}
+        run: |
+          git init source
+          git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
+          git -C source switch --detach FETCH_HEAD
+          git -C source fetch --depth 6 https://github.com/airbud-cpu/ios-on-switch-lmao.git 7a6c677770946c0f8f8787cc81122c2ea07d44f9
+          git -C source cherry-pick --no-commit \
+            311c27101d9c01e432f07d6d60c636700777178a \
+            d3e9ea887f18389739f13284ad2731f708e4008b \
+            500fe31405071db1c6c888d1dffe07456325e3f6 \
+            7a6c677770946c0f8f8787cc81122c2ea07d44f9
+          git -C source diff --cached --check
+          python3 - <<'PY'
+          from pathlib import Path
+          signing = Path('source/bootstrap/signing.py')
+          source = signing.read_text()
+          original = '    subprocess.run([*args, str(path)], check=True, capture_output=True)'
+          if source.count(original) != 1:
+              raise SystemExit('The bootstrap signing helper differs from the expected revision')
+          signing.write_text(source.replace(original, '    subprocess.run([*args, str(path)], check=True)'))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          crawl = Path('source/tools/gpu/shaders/crawl.py')
+          source = crawl.read_text()
+          original = (
+              '                if name.endswith(SKIP) or not path.is_file() or path.is_symlink() or path.stat().st_size < HEADER:\n'
+              '                    continue\n'
+              '                self.file(path, str(path.relative_to(root)))'
+          )
+          replacement = (
+              '                if name.endswith(SKIP):\n'
+              '                    continue\n'
+              '                relative = str(path.relative_to(root))\n'
+              '                try:\n'
+              '                    info = path.lstat()\n'
+              '                    if stat.S_ISREG(info.st_mode) and info.st_size >= HEADER:\n'
+              '                        self.file(path, relative)\n'
+              '                except FileNotFoundError:\n'
+              "                    self.unreadable.append({'where': relative, 'why': 'entry disappeared during the crawl'})"
+          )
+          if source.count(original) != 1:
+              raise SystemExit('The shader crawler differs from the expected revision')
+          mount_loop = (
+              '    for i, image in enumerate(args.image):\n'
+              '        with mounted(image, work / str(i)) as root:\n'
+              '            crawl.volume(root)'
+          )
+          isolated_loop = (
+              '    work.mkdir()\n'
+              '    for i, image in enumerate(args.image):\n'
+              "        private_image = work / f'{i}.dmg'\n"
+              "        subprocess.run(['/bin/cp', '-c', str(image), str(private_image)], check=True)\n"
+              '        try:\n'
+              '            with mounted(private_image, work / str(i)) as root:\n'
+              '                crawl.volume(root)\n'
+              '                if not root.is_mount():\n'
+              "                    raise RuntimeError(f'The shader source volume detached while reading {image}')\n"
+              '        finally:\n'
+              '            private_image.unlink()'
+          )
+          if source.count(mount_loop) != 1:
+              raise SystemExit('The shader crawler mount loop differs from the expected revision')
+          crawl.write_text(source.replace('import shutil\n', 'import shutil\nimport stat\n')
+                           .replace(original, replacement).replace(mount_loop, isolated_loop))
+          PY
+          if [[ $RAW_SHADER_PACK != true ]]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          shader_build = Path('source/gpu/seed/BUILD.bazel')
+          source = shader_build.read_text()
+          raw_pack = '    raw = ":pack",\n'
+          if source.count(raw_pack) != 1:
+              raise SystemExit('The shader tree differs from the expected revision')
+          shader_build.write_text(source.replace(raw_pack, ''))
+          PY
+          fi
+          df -h .
+      - name: Select the available Xcode
+        run: |
+          for version in 27C5035i 27B52; do
+            for app in /Applications/Xcode*.app; do
+              if [[ $(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist" 2>/dev/null) == "$version" ]]; then
+                developer_dir="$(cd "$app" && pwd -P)/Contents/Developer"
+                DEVELOPER_DIR="$developer_dir" xcodebuild -version
+                printf 'DEVELOPER_DIR=%s\n' "$developer_dir" >> "$GITHUB_ENV"
+                if [[ $version == 27B52 ]]; then
+                  printf 'SWITCH_ALLOW_UNPINNED_XCODE=1\n' >> "$GITHUB_ENV"
+                fi
+                exit 0
+              fi
+            done
+          done
+          echo '::error::The runner has neither Xcode 27.3 build 27C5035i nor Xcode 27.2 build 27B52.'
+          exit 1
+      - name: Install the Metal compiler if needed
+        run: xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Verify the artifact encryption tool and recipient
+        env:
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          test -n "$AGE_RECIPIENT"
+          archive="$RUNNER_TEMP/age-v1.4.0-darwin-arm64.tar.gz"
+          curl --retry 2 -fsSL https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o "$archive"
+          printf '%s  %s\n' 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 "$archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP" age/age
+          printf 'recipient check\n' | "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" >/dev/null
+      - name: Build and sign the bootstrap first
+        working-directory: source
+        run: |
+          bazelisk --output_user_root="$RUNNER_TEMP/bazel" build --config=release --jobs=4 \
+            --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local //bootstrap:payload
+      - name: Assemble and validate the installation files
+        working-directory: source
+        env:
+          IPADOS: ${{ inputs.ipados }}
+          SHADER_DEPTH: ${{ inputs.shader_depth }}
+        run: |
+          flags=(--config=release --jobs=4 --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
+          flags+=("--//gpu/seed:depth=$SHADER_DEPTH")
+          if [[ $IPADOS == 27 ]]; then flags+=(--config=ios27); fi
+          bazelisk --output_user_root="$RUNNER_TEMP/bazel" run //:image "${flags[@]}" -- \
+            --scratch "$RUNNER_TEMP/image-scratch" --out "$RUNNER_TEMP/sd"
+          test -s "$RUNNER_TEMP/sd/switchroot/ios/IOS${IPADOS}.SII.001"
+          test -s "$RUNNER_TEMP/sd/bootloader/payloads/install-ios.bin"
+          (cd "$RUNNER_TEMP/sd" && find bootloader switchroot -type f -print0 | xargs -0 shasum -a 256) > "$RUNNER_TEMP/image-SHA256SUMS"
+      - name: Encrypt the finished image
+        env:
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          tar -C "$RUNNER_TEMP" -cf - sd/bootloader sd/switchroot image-SHA256SUMS | \
+            "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" -o "$RUNNER_TEMP/switch-v2-install-image.tar.age"
+          test -s "$RUNNER_TEMP/switch-v2-install-image.tar.age"
+      - name: Store the encrypted image
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: switch-v2-install-image-encrypted
+          path: ${{ runner.temp }}/switch-v2-install-image.tar.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
