@@ -106,6 +106,17 @@ jobs:
           shader_build.write_text(source.replace(raw_pack, ''))
           PY
           fi
+          python3 - <<'PY'
+          from pathlib import Path
+          compose = Path('source/tools/install/compose.py')
+          source = compose.read_text()
+          for variable in ('whole', 'disk'):
+              original = f"host.run('hdiutil', 'detach', {variable}, log=log)"
+              if source.count(original) != 2:
+                  raise SystemExit('The image compose detach calls differ from the expected revision')
+              source = source.replace(original, f'disks.detach({variable}, log)')
+          compose.write_text(source)
+          PY
           df -h .
       - name: Select the available Xcode
         run: |
