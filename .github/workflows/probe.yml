@@ -1,0 +1,17 @@
+name: Verify the standard macOS runner
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - name: Check the runner and compiler
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer /usr/bin/xcodebuild -version
+          df -h .
