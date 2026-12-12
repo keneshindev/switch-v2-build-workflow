@@ -10,8 +10,8 @@ on:
       shader_depth:
         description: Shader precompilation depth (corpus is faster)
         type: choice
-        options: [corpus, deep]
-        default: corpus
+        options: [none, corpus, deep]
+        default: none
       raw_shader_pack:
         description: Precompile the full GPU pipeline pack (takes significantly longer)
         type: boolean
@@ -148,7 +148,11 @@ jobs:
           SHADER_DEPTH: ${{ inputs.shader_depth }}
         run: |
           flags=(--config=release --jobs=4 --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
-          flags+=("--//gpu/seed:depth=$SHADER_DEPTH")
+          if [[ $SHADER_DEPTH == none ]]; then
+            flags+=(--//install:shader_seed=//install:none --//install:shader_seed_size=//install:none)
+          else
+            flags+=("--//gpu/seed:depth=$SHADER_DEPTH")
+          fi
           if [[ $IPADOS == 27 ]]; then flags+=(--config=ios27); fi
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" run //:image "${flags[@]}" -- \
             --scratch "$RUNNER_TEMP/image-scratch" --out "$RUNNER_TEMP/sd"
