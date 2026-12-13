@@ -160,6 +160,16 @@ jobs:
           done
           echo '::error::The runner has neither Xcode 27.3 build 27C5035i nor Xcode 27.2 build 27B52.'
           exit 1
+      - name: Free runner space for image packaging
+        run: |
+          sudo xcode-select -s "$DEVELOPER_DIR"
+          for app in /Applications/Xcode_27.app /Applications/Xcode_27.1.app; do
+            if [[ -d $app && ! -L $app && $app/Contents/Developer != "$DEVELOPER_DIR" ]]; then
+              du -sh "$app"
+              sudo rm -rf -- "$app"
+            fi
+          done
+          df -h "$RUNNER_TEMP"
       - name: Install the Metal compiler if needed
         run: xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: Verify the artifact encryption tool and recipient
