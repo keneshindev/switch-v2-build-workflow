@@ -133,9 +133,12 @@ jobs:
               '            return\n'
               '        except host.HostError as error:\n'
               '            detail = str(error).lower()\n'
-              '            if not any(stall in detail for stall in ("busy", "could not be unmounted", "dissented")):\n'
+              '            if not any(stall in detail for stall in (\n'
+              '                "busy", "could not be unmounted", "dissented", "volume failed to eject"\n'
+              '            )):\n'
               '                raise\n'
               '            time.sleep(delay)\n'
+              "    host.run('diskutil', 'unmountDisk', 'force', disk, check=False, log=log)\n"
               "    host.run('diskutil', 'eject', 'force', disk, log=log)"
           )
           if source.count(original) != 1:
@@ -200,16 +203,26 @@ jobs:
             flags+=("--//gpu/seed:depth=$SHADER_DEPTH")
           fi
           if [[ $IPADOS == 27 ]]; then flags+=(--config=ios27); fi
-          bazelisk --output_user_root="$RUNNER_TEMP/bazel" run //:image "${flags[@]}" -- \
-            --scratch "$RUNNER_TEMP/image-scratch" --out "$RUNNER_TEMP/sd"
+          build_image() {
+            bazelisk --output_user_root="$RUNNER_TEMP/bazel" run //:image "${flags[@]}" -- \
+              --out "$RUNNER_TEMP/sd"
+          }
+          if ! build_image 2>&1 | tee "$RUNNER_TEMP/image-build.log"; then
+            grep -Eiq 'FAILED: .* (detach|eject|unmount)' "$RUNNER_TEMP/image-build.log" || exit 1
+            echo 'Retrying image assembly after a temporary disk error.'
+            build_image
+          fi
           test -s "$RUNNER_TEMP/sd/switchroot/ios/IOS${IPADOS}.SII.001"
           test -s "$RUNNER_TEMP/sd/bootloader/payloads/install-ios.bin"
-          (cd "$RUNNER_TEMP/sd" && find bootloader switchroot -type f -print0 | xargs -0 shasum -a 256) > "$RUNNER_TEMP/image-SHA256SUMS"
+          test -s "$RUNNER_TEMP/sd/.switch-ios-image"
+          (cd "$RUNNER_TEMP/sd" && find bootloader switchroot .switch-ios-image -type f -print0 | xargs -0 shasum -a 256) > "$RUNNER_TEMP/image-SHA256SUMS"
+          bazelisk --output_user_root="$RUNNER_TEMP/bazel" clean --expunge
+          df -h "$RUNNER_TEMP"
       - name: Encrypt the finished image
         env:
           AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
         run: |
-          tar -C "$RUNNER_TEMP" -cf - sd/bootloader sd/switchroot image-SHA256SUMS | \
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP" -cf - sd/bootloader sd/switchroot sd/.switch-ios-image image-SHA256SUMS | \
             "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" -o "$RUNNER_TEMP/switch-v2-install-image.tar.age"
           test -s "$RUNNER_TEMP/switch-v2-install-image.tar.age"
       - name: Store the encrypted image
