@@ -119,6 +119,7 @@ def enable_root_driver(driver):
     bool emmcStopping = false;
     IOReturn emmcTransfer(IOMemoryDescriptor *, uint64_t, uint64_t, bool, IOStorageCompletion *);
     IOReturn emmcSync();
+    bool setupSd();
 ''' + anchor)
     anchor = "    // No attributes: the default class, as IOStorage's own default priority.\n"
     replace(driver, anchor, '''    if (owner->emmcLock)
@@ -132,12 +133,7 @@ def enable_root_driver(driver):
         return owner->emmcSync();
 ''' + anchor))
     anchor = 'bool NativeSwitchBlock::setup()\n{'
-    source = driver.read_text()
-    if source.count(anchor) != 1:
-        raise SystemExit('Unexpected storage setup definition')
-    start = source.index(anchor)
-    end = source.index('\n}\n', start) + len('\n}')
-    replace(driver, source[start:end], r'''IOReturn NativeSwitchBlock::emmcTransfer(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count,
+    replace(driver, anchor, r'''IOReturn NativeSwitchBlock::emmcTransfer(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count,
                                          bool write, IOStorageCompletion *completion)
 {
     if (!emmc.window.contains(lba, count))
@@ -185,7 +181,10 @@ bool NativeSwitchBlock::setup()
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
     return true;
-}''')
+}
+
+bool NativeSwitchBlock::setupSd()
+{''')
     for method in ('suspend', 'resume', 'pagingOff', 'shutdown'):
         anchor = f'void NativeSwitchBlock::{method}()\n{{'
         guard = '    if (emmcLock)\n        return;'
