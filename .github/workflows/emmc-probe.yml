@@ -1,0 +1,86 @@
+name: Build read-only eMMC probe
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare the probe source
+        run: |
+          git init source
+          git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
+          git -C source switch --detach FETCH_HEAD
+          python3 .github/emmc-probe.py source
+          git -C source diff --check
+      - name: Select the available Xcode
+        run: |
+          for version in 27C5035i 27B52; do
+            for app in /Applications/Xcode*.app; do
+              if [[ $(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist" 2>/dev/null) == "$version" ]]; then
+                developer_dir="$(cd "$app" && pwd -P)/Contents/Developer"
+                DEVELOPER_DIR="$developer_dir" xcodebuild -version
+                printf 'DEVELOPER_DIR=%s\n' "$developer_dir" >> "$GITHUB_ENV"
+                if [[ $version == 27B52 ]]; then
+                  printf 'SWITCH_ALLOW_UNPINNED_XCODE=1\n' >> "$GITHUB_ENV"
+                fi
+                exit 0
+              fi
+            done
+          done
+          echo '::error::The runner has neither Xcode 27.3 build 27C5035i nor Xcode 27.2 build 27B52.'
+          exit 1
+      - name: Free runner space for the kernel build
+        run: |
+          sudo xcode-select -s "$DEVELOPER_DIR"
+          for app in /Applications/Xcode_27.app /Applications/Xcode_27.1.app; do
+            if [[ -d $app && ! -L $app && $app/Contents/Developer != "$DEVELOPER_DIR" ]]; then
+              du -sh "$app"
+              sudo rm -rf -- "$app"
+            fi
+          done
+          df -h "$RUNNER_TEMP"
+      - name: Install the Metal compiler if needed
+        run: xcrun -sdk iphoneos metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Verify the artifact encryption tool and recipient
+        env:
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          test -n "$AGE_RECIPIENT"
+          archive="$RUNNER_TEMP/age-v1.4.0-darwin-arm64.tar.gz"
+          curl --retry 2 -fsSL https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o "$archive"
+          printf '%s  %s\n' 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 "$archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP" age/age
+          printf 'recipient check\n' | "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" >/dev/null
+      - name: Build the iPadOS 17 eMMC probe boot file
+        working-directory: source
+        run: |
+          bazelisk --output_user_root="$RUNNER_TEMP/bazel" build --config=release --jobs=4 \
+            --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local \
+            --output_groups=emmc_probe //boot:package
+          probe=$(find -L bazel-bin/boot -type f -name bl33.bin -print -quit)
+          test -n "$probe"
+          test -s "$probe"
+          cp "$probe" "$RUNNER_TEMP/bl33.bin"
+      - name: Encrypt the diagnostic boot file
+        env:
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          cd "$RUNNER_TEMP"
+          shasum -a 256 bl33.bin > probe-SHA256SUMS
+          COPYFILE_DISABLE=1 tar -cf - bl33.bin probe-SHA256SUMS | \
+            "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" -o "$RUNNER_TEMP/switch-emmc-probe.tar.age"
+      - name: Upload the encrypted boot file
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: switch-emmc-probe-encrypted
+          path: ${{ runner.temp }}/switch-emmc-probe.tar.age
+          compression-level: 0
+          retention-days: 1
