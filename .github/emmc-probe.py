@@ -53,7 +53,7 @@ def main(source, root_driver, verbose_console, multiblock):
 
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
     if root_driver:
-        enable_root_driver(driver, multiblock)
+        enable_root_driver(driver, multiblock, verbose_console)
         enable_root_trace(source, verbose_console)
     else:
         install_probe(driver)
@@ -126,10 +126,12 @@ bool NativeSwitchBlock::setup()
     probeEmmcGpt();''')
 
 
-def enable_root_driver(driver, multiblock):
+def enable_root_driver(driver, multiblock, verbose_console):
     code = Path(__file__).with_name('emmc-root.inc').read_text()
     anchor = 'class NativeSwitchBlock;'
-    replace(driver, anchor, f'#define SWITCH_EMMC_MULTIBLOCK {int(multiblock)}\n' + code + '\n' + anchor)
+    flags = f'#define SWITCH_EMMC_MULTIBLOCK {int(multiblock)}\n'
+    flags += f'#define SWITCH_EMMC_TRACE_IO {int(verbose_console)}\n'
+    replace(driver, anchor, flags + code + '\n' + anchor)
     anchor = '    void publishFiles();\n'
     replace(driver, anchor, '''    SwitchEmmcRoot emmc;
     IOLock *emmcLock = nullptr;
@@ -137,6 +139,12 @@ def enable_root_driver(driver, multiblock):
     EmmcRequest *emmcHead = nullptr, *emmcTail = nullptr;
     EmmcRequest *emmcDone = nullptr, *emmcDoneTail = nullptr;
     uint64_t emmcSubmitted = 0, emmcFinished = 0;
+#if SWITCH_EMMC_TRACE_IO
+    uint64_t emmcCallbacksReturned = 0;
+    uint64_t emmcTransferStarted = 0, emmcTransferLba = 0;
+    uint64_t emmcCallbackStarted = 0, emmcCallbackLba = 0;
+    static void emmcTraceWorker(void *, wait_result_t);
+#endif
     bool emmcStopping = false;
     static void emmcWorker(void *, wait_result_t);
     static void emmcCompletionWorker(void *, wait_result_t);
@@ -191,6 +199,10 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
         while (!self->emmcHead)
             IOLockSleep(self->emmcLock, &self->emmcHead, THREAD_UNINT);
         auto *request = emmcDequeue(self->emmcHead, self->emmcTail);
+#if SWITCH_EMMC_TRACE_IO
+        self->emmcTransferStarted = switch_now_ns();
+        self->emmcTransferLba = request->lba;
+#endif
         IOLockUnlock(self->emmcLock);
         while (request->done < request->count) {
             const uint64_t offset = request->done * kSector;
@@ -226,6 +238,9 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
             clock_interval_to_deadline(5000, kMillisecondScale, &displayDeadline);
         }
         IOLockLock(self->emmcLock);
+#if SWITCH_EMMC_TRACE_IO
+        self->emmcTransferStarted = 0;
+#endif
         ++self->emmcFinished;
         emmcEnqueue(self->emmcDone, self->emmcDoneTail, request);
         IOLockWakeup(self->emmcLock, &self->emmcFinished, false);
@@ -243,6 +258,10 @@ void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
         while (!self->emmcDone)
             IOLockSleep(self->emmcLock, &self->emmcDone, THREAD_UNINT);
         auto *request = emmcDequeue(self->emmcDone, self->emmcDoneTail);
+#if SWITCH_EMMC_TRACE_IO
+        self->emmcCallbackStarted = switch_now_ns();
+        self->emmcCallbackLba = request->lba;
+#endif
         IOLockUnlock(self->emmcLock);
         const IOStorageCompletion completion = request->completion;
         if (first)
@@ -253,10 +272,50 @@ void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
             switch_emmc_boot_marker(9, "XNU EMMC FIRST CALLBACK RETURN");
             first = false;
         }
+#if SWITCH_EMMC_TRACE_IO
+        IOLockLock(self->emmcLock);
+        self->emmcCallbackStarted = 0;
+        ++self->emmcCallbacksReturned;
+        IOLockUnlock(self->emmcLock);
+#endif
         request->buffer->release();
         IOFree(request, sizeof(*request));
     }
 }
+
+#if SWITCH_EMMC_TRACE_IO
+void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
+{
+    auto *self = static_cast<NativeSwitchBlock *>(context);
+    constexpr uint64_t nsPerMs = 1000000;
+    uint64_t previousFinished = 0, previousCallbacks = 0;
+    unsigned samples = 0;
+    for (;;) {
+        IOSleep(5000);
+        ++samples;
+        IOLockLock(self->emmcLock);
+        const uint64_t now = switch_now_ns();
+        const uint64_t pendingIo = self->emmcSubmitted - self->emmcFinished;
+        const uint64_t pendingCallbacks = self->emmcFinished - self->emmcCallbacksReturned;
+        const uint64_t ioLba = self->emmcTransferLba;
+        const uint64_t callbackLba = self->emmcCallbackLba;
+        const uint64_t ioMs = self->emmcTransferStarted ? (now - self->emmcTransferStarted) / nsPerMs : 0;
+        const uint64_t callbackMs = self->emmcCallbackStarted ? (now - self->emmcCallbackStarted) / nsPerMs : 0;
+        const bool ioStalled = pendingIo && previousFinished == self->emmcFinished;
+        const bool callbacksStalled = pendingCallbacks && previousCallbacks == self->emmcCallbacksReturned;
+        previousFinished = self->emmcFinished;
+        previousCallbacks = self->emmcCallbacksReturned;
+        IOLockUnlock(self->emmcLock);
+        if ((samples <= 72 && samples % 6 == 0) || ioStalled || callbacksStalled ||
+            ioMs >= 2000 || callbackMs >= 2000) {
+            printf("eMMC trace: %llu I/O done, %llu callbacks returned; I/O pending %llu, "
+                   "active %llu ms (LBA %llu); callbacks pending %llu, active %llu ms (LBA %llu)\n",
+                   previousFinished, previousCallbacks, pendingIo, ioMs, ioLba,
+                   pendingCallbacks, callbackMs, callbackLba);
+        }
+    }
+}
+#endif
 
 IOReturn NativeSwitchBlock::emmcSync()
 {
@@ -295,6 +354,12 @@ bool NativeSwitchBlock::setup()
     if (kernel_thread_start(&NativeSwitchBlock::emmcCompletionWorker, this, &thread) != KERN_SUCCESS)
         panic("eMMC root: could not start the completion worker");
     thread_deallocate(thread);
+#if SWITCH_EMMC_TRACE_IO
+    if (kernel_thread_start(&NativeSwitchBlock::emmcTraceWorker, this, &thread) == KERN_SUCCESS)
+        thread_deallocate(thread);
+    else
+        printf("eMMC: could not start the I/O trace worker\n");
+#endif
     return true;
 }
 
