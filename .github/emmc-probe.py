@@ -120,7 +120,7 @@ def enable_root_driver(driver):
     IOReturn emmcTransfer(IOMemoryDescriptor *, uint64_t, uint64_t, bool, IOStorageCompletion *);
     IOReturn emmcSync();
 ''' + anchor)
-    anchor = '    if (!shared && owner->fileDisk)\n'
+    anchor = "    // No attributes: the default class, as IOStorage's own default priority.\n"
     replace(driver, anchor, '''    if (owner->emmcLock)
         return owner->emmcTransfer(buffer, window->first + block, count, direction == kIODirectionOut, completion);
 ''' + anchor)
@@ -132,7 +132,12 @@ def enable_root_driver(driver):
         return owner->emmcSync();
 ''' + anchor))
     anchor = 'bool NativeSwitchBlock::setup()\n{'
-    replace(driver, anchor, r'''IOReturn NativeSwitchBlock::emmcTransfer(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count,
+    source = driver.read_text()
+    if source.count(anchor) != 1:
+        raise SystemExit('Unexpected storage setup definition')
+    start = source.index(anchor)
+    end = source.index('\n}\n', start) + len('\n}')
+    replace(driver, source[start:end], r'''IOReturn NativeSwitchBlock::emmcTransfer(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count,
                                          bool write, IOStorageCompletion *completion)
 {
     if (!emmc.window.contains(lba, count))
@@ -180,12 +185,7 @@ bool NativeSwitchBlock::setup()
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
     return true;
-}
-
-#if 0 // The stock setup requires an SD-card handoff and programs SDMMC1.
-''' + anchor)
-    anchor = '// GPT: exactly one APFS partition.'
-    replace(driver, anchor, '#endif\n\n' + anchor)
+}''')
     for method in ('suspend', 'resume', 'pagingOff', 'shutdown'):
         anchor = f'void NativeSwitchBlock::{method}()\n{{'
         guard = '    if (emmcLock)\n        return;'
