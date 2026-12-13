@@ -74,7 +74,7 @@ jobs:
         run: |
           flags=(--config=release --jobs=4 --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
-            //drivers/NativeSwitchBlock:NativeSwitchBlock_cc
+            //drivers/NativeSwitchBlock:NativeSwitchBlock
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
             --output_groups=emmc_probe //boot:package
           probe=$(find -L bazel-bin/boot -type f -name bl33.bin -print -quit)
