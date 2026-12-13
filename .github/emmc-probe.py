@@ -1,6 +1,6 @@
 """Prepare a diagnostic-only source tree for one inherited eMMC sector read."""
 
-import sys
+import argparse
 from pathlib import Path
 
 
@@ -11,7 +11,7 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source):
+def main(source, root_driver):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -36,6 +36,16 @@ def main(source):
     loader.write_text(text.replace('#if LOAD_SD_REFERENCE\n', '#if 0 /* eMMC probe build has no SD handoff */\n'))
 
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
+    if root_driver:
+        enable_root_driver(driver)
+    else:
+        install_probe(driver)
+    replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
+            '            boot_script = depset([script_text]),\n'
+            '            emmc_probe = depset([bl33]),')
+
+
+def install_probe(driver):
     replace(driver, 'bool NativeSwitchBlock::setup()\n{',
             r'''// Diagnostic-only. Firmware selected the eMMC user area and left SDMMC4 running.
 [[noreturn]] static void probeEmmcGpt()
@@ -97,10 +107,113 @@ def main(source):
 bool NativeSwitchBlock::setup()
 {
     probeEmmcGpt();''')
-    replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
-            '            boot_script = depset([script_text]),\n'
-            '            emmc_probe = depset([bl33]),')
+
+
+def enable_root_driver(driver):
+    code = Path(__file__).with_name('emmc-root.inc').read_text()
+    anchor = 'class NativeSwitchBlock;'
+    replace(driver, anchor, code + '\n' + anchor)
+    anchor = '    void publishFiles();\n'
+    replace(driver, anchor, '''    SwitchEmmcRoot emmc;
+    IOLock *emmcLock = nullptr;
+    bool emmcStopping = false;
+    IOReturn emmcTransfer(IOMemoryDescriptor *, uint64_t, uint64_t, bool, IOStorageCompletion *);
+    IOReturn emmcSync();
+''' + anchor)
+    anchor = '    if (!shared && owner->fileDisk)\n'
+    replace(driver, anchor, '''    if (owner->emmcLock)
+        return owner->emmcTransfer(buffer, window->first + block, count, direction == kIODirectionOut, completion);
+''' + anchor)
+    anchor = '    return owner->synchronize(window);'
+    text = driver.read_text()
+    if text.count(anchor) != 2:
+        raise SystemExit('Unexpected synchronize entry points')
+    driver.write_text(text.replace(anchor, '''    if (owner->emmcLock)
+        return owner->emmcSync();
+''' + anchor))
+    anchor = 'bool NativeSwitchBlock::setup()\n{'
+    replace(driver, anchor, r'''IOReturn NativeSwitchBlock::emmcTransfer(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count,
+                                         bool write, IOStorageCompletion *completion)
+{
+    if (!emmc.window.contains(lba, count))
+        return kIOReturnBadArgument;
+    uint8_t bytes[kSector];
+    uint64_t done = 0;
+    IOReturn status = kIOReturnSuccess;
+    IOLockLock(emmcLock);
+    if (emmcStopping || emmc.failed) {
+        IOLockUnlock(emmcLock);
+        return kIOReturnNotReady;
+    }
+    while (done < count) {
+        const uint64_t offset = done * kSector;
+        if ((write && buffer->readBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes)) ||
+            !emmc.transfer(lba + done, write, bytes) ||
+            (!write && buffer->writeBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes))) {
+            status = kIOReturnIOError;
+            break;
+        }
+        ++done;
+    }
+    IOLockUnlock(emmcLock);
+    if (completion->action)
+        completion->action(completion->target, completion->parameter, status, done * kSector);
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeSwitchBlock::emmcSync()
+{
+    IOLockLock(emmcLock);
+    const bool healthy = !emmc.failed;
+    IOLockUnlock(emmcLock);
+    // Accepted writes already wait for the card's programming state to end, with the cache disabled.
+    return healthy ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+bool NativeSwitchBlock::setup()
+{
+    if (!emmc.setup())
+        panic("eMMC root: no unique valid APFS target on the initialized eMMC user area");
+    emmcLock = IOLockAlloc();
+    if (!emmcLock)
+        return false;
+    rootWindow = emmc.window;
+    maxSectors = maxWriteSectors = 128;
+    return true;
+}
+
+#if 0 // The stock setup requires an SD-card handoff and programs SDMMC1.
+''' + anchor)
+    anchor = '// GPT: exactly one APFS partition.'
+    replace(driver, anchor, '#endif\n\n' + anchor)
+    for method in ('suspend', 'resume', 'pagingOff', 'shutdown'):
+        anchor = f'void NativeSwitchBlock::{method}()\n{{'
+        guard = '    if (emmcLock)\n        return;'
+        if method == 'shutdown':
+            guard = '''    if (emmcLock) {
+        if (panic_active() || !preemption_enabled())
+            return;
+        IOLockLock(emmcLock);
+        emmcStopping = true;
+        IOLockUnlock(emmcLock);
+        return;
+    }'''
+        replace(driver, anchor, anchor + '\n' + guard)
+    anchor = '    owner->publishFiles();'
+    replace(driver, anchor, '    if (!owner->emmcLock)\n    ' + anchor)
+    anchor = '        features->setObject(kIOStorageFeaturePriority, kOSBooleanTrue);'
+    replace(driver, anchor, '        if (!provider->emmcLock)\n    ' + anchor)
+    anchor = '    owner->promote(window, extents, count, static_cast<uint8_t>(priority >> 6), cryptex);'
+    replace(driver, anchor, '    if (!owner->emmcLock)\n    ' + anchor)
+    anchor = '    return shared ? kIOReturnUnsupported : owner->unmap(extents, count, window->count);'
+    replace(driver, anchor, anchor.replace('return shared ?', 'return (shared || owner->emmcLock) ?'))
+    anchor = '    gOwner->reportState("root wait timed out");'
+    replace(driver, anchor, '    if (!gOwner->emmcLock)\n    ' + anchor)
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('source', type=Path)
+    parser.add_argument('--root-driver', action='store_true')
+    args = parser.parse_args()
+    main(args.source, args.root_driver)

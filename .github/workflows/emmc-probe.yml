@@ -1,5 +1,11 @@
-name: Build read-only eMMC probe
-on: workflow_dispatch
+name: Build Switch eMMC boot file
+on:
+  workflow_dispatch:
+    inputs:
+      root_driver:
+        type: boolean
+        description: Build the experimental eMMC APFS root driver
+        default: false
 
 permissions:
   contents: read
@@ -14,11 +20,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Prepare the probe source
+        env:
+          ROOT_DRIVER: ${{ inputs.root_driver }}
         run: |
           git init source
           git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
           git -C source switch --detach FETCH_HEAD
-          python3 .github/emmc-probe.py source
+          args=()
+          if [[ $ROOT_DRIVER == true ]]; then args+=(--root-driver); fi
+          python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
         run: |
@@ -80,7 +90,7 @@ jobs:
       - name: Upload the encrypted boot file
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: switch-emmc-probe-encrypted
+          name: ${{ inputs.root_driver && 'switch-emmc-root-encrypted' || 'switch-emmc-probe-encrypted' }}
           path: ${{ runner.temp }}/switch-emmc-probe.tar.age
           compression-level: 0
           retention-days: 1
