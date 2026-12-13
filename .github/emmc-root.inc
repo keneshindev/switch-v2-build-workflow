@@ -14,6 +14,35 @@ constexpr uint32_t kEmmcTimeoutUs = 500000;
 constexpr uint8_t kEmmcRootType[16] = {0x8c, 0x47, 0x57, 0xf2, 0x6d, 0x22, 0x7e, 0x4b,
                                         0xa6, 0x4a, 0x3f, 0x49, 0x89, 0xde, 0x1e, 0xc5};
 
+struct EmmcRequest {
+    EmmcRequest *next;
+    IOMemoryDescriptor *buffer;
+    uint64_t lba, count;
+    bool write;
+    IOStorageCompletion completion;
+    IOReturn status;
+    uint64_t done;
+};
+
+void emmcEnqueue(EmmcRequest *&head, EmmcRequest *&tail, EmmcRequest *request)
+{
+    request->next = nullptr;
+    if (tail)
+        tail->next = request;
+    else
+        head = request;
+    tail = request;
+}
+
+EmmcRequest *emmcDequeue(EmmcRequest *&head, EmmcRequest *&tail)
+{
+    auto *request = head;
+    head = request->next;
+    if (!head)
+        tail = nullptr;
+    return request;
+}
+
 struct SwitchEmmcRoot {
     volatile uint8_t *host = nullptr;
     SwitchSdWindow window = {};
@@ -152,3 +181,5 @@ struct SwitchEmmcRoot {
     }
 };
 }  // namespace
+
+extern "C" void switch_emmc_boot_marker(unsigned row, const char *message);

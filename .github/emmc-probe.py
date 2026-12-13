@@ -38,6 +38,7 @@ def main(source, root_driver):
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
     if root_driver:
         enable_root_driver(driver)
+        enable_root_trace(source)
     else:
         install_probe(driver)
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
@@ -116,7 +117,12 @@ def enable_root_driver(driver):
     anchor = '    void publishFiles();\n'
     replace(driver, anchor, '''    SwitchEmmcRoot emmc;
     IOLock *emmcLock = nullptr;
+    EmmcRequest *emmcHead = nullptr, *emmcTail = nullptr;
+    EmmcRequest *emmcDone = nullptr, *emmcDoneTail = nullptr;
+    uint64_t emmcSubmitted = 0, emmcFinished = 0;
     bool emmcStopping = false;
+    static void emmcWorker(void *, wait_result_t);
+    static void emmcCompletionWorker(void *, wait_result_t);
     IOReturn emmcTransfer(IOMemoryDescriptor *, uint64_t, uint64_t, bool, IOStorageCompletion *);
     IOReturn emmcSync();
     bool setupSd();
@@ -138,48 +144,110 @@ def enable_root_driver(driver):
 {
     if (!emmc.window.contains(lba, count))
         return kIOReturnBadArgument;
-    uint8_t bytes[kSector];
-    uint64_t done = 0;
-    IOReturn status = kIOReturnSuccess;
+    auto *request = static_cast<EmmcRequest *>(IOMalloc(sizeof(EmmcRequest)));
+    if (!request)
+        return kIOReturnNoMemory;
+    *request = {nullptr, buffer, lba, count, write, *completion, kIOReturnSuccess, 0};
     IOLockLock(emmcLock);
-    if (emmcStopping || emmc.failed) {
+    if (emmcStopping) {
         IOLockUnlock(emmcLock);
+        IOFree(request, sizeof(*request));
         return kIOReturnNotReady;
     }
-    while (done < count) {
-        const uint64_t offset = done * kSector;
-        if ((write && buffer->readBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes)) ||
-            !emmc.transfer(lba + done, write, bytes) ||
-            (!write && buffer->writeBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes))) {
-            status = kIOReturnIOError;
-            break;
-        }
-        ++done;
-    }
+    buffer->retain();
+    emmcEnqueue(emmcHead, emmcTail, request);
+    ++emmcSubmitted;
+    IOLockWakeup(emmcLock, &emmcHead, true);
     IOLockUnlock(emmcLock);
-    if (completion->action)
-        completion->action(completion->target, completion->parameter, status, done * kSector);
     return kIOReturnSuccess;
+}
+
+void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
+{
+    auto *self = static_cast<NativeSwitchBlock *>(context);
+    uint8_t bytes[kSector];
+    bool first = true;
+    for (;;) {
+        IOLockLock(self->emmcLock);
+        while (!self->emmcHead)
+            IOLockSleep(self->emmcLock, &self->emmcHead, THREAD_UNINT);
+        auto *request = emmcDequeue(self->emmcHead, self->emmcTail);
+        IOLockUnlock(self->emmcLock);
+        while (request->done < request->count) {
+            const uint64_t offset = request->done * kSector;
+            auto *buffer = request->buffer;
+            if ((request->write && buffer->readBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes)) ||
+                !self->emmc.transfer(request->lba + request->done, request->write, bytes) ||
+                (!request->write && buffer->writeBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes))) {
+                request->status = kIOReturnIOError;
+                break;
+            }
+            ++request->done;
+        }
+        if (first) {
+            switch_emmc_boot_marker(2, request->status == kIOReturnSuccess ?
+                                    "XNU EMMC FIRST REQUEST COMPLETE" : "XNU EMMC FIRST REQUEST FAILED");
+            first = false;
+        }
+        if (self->emmc.failed)
+            panic("eMMC: %s at LBA %llu failed, host status %#x response %#x",
+                  request->write ? "write" : "read", request->lba + request->done,
+                  switch_mmio_read32(self->emmc.host, 0x30), switch_mmio_read32(self->emmc.host, 0x10));
+        IOLockLock(self->emmcLock);
+        ++self->emmcFinished;
+        emmcEnqueue(self->emmcDone, self->emmcDoneTail, request);
+        IOLockWakeup(self->emmcLock, &self->emmcFinished, false);
+        IOLockWakeup(self->emmcLock, &self->emmcDone, true);
+        IOLockUnlock(self->emmcLock);
+    }
+}
+
+void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
+{
+    auto *self = static_cast<NativeSwitchBlock *>(context);
+    for (;;) {
+        IOLockLock(self->emmcLock);
+        while (!self->emmcDone)
+            IOLockSleep(self->emmcLock, &self->emmcDone, THREAD_UNINT);
+        auto *request = emmcDequeue(self->emmcDone, self->emmcDoneTail);
+        IOLockUnlock(self->emmcLock);
+        const IOStorageCompletion completion = request->completion;
+        if (completion.action)
+            completion.action(completion.target, completion.parameter, request->status, request->done * kSector);
+        request->buffer->release();
+        IOFree(request, sizeof(*request));
+    }
 }
 
 IOReturn NativeSwitchBlock::emmcSync()
 {
     IOLockLock(emmcLock);
-    const bool healthy = !emmc.failed;
+    const uint64_t fence = emmcSubmitted;
+    while (emmcFinished < fence)
+        IOLockSleep(emmcLock, &emmcFinished, THREAD_UNINT);
     IOLockUnlock(emmcLock);
     // Accepted writes already wait for the card's programming state to end, with the cache disabled.
-    return healthy ? kIOReturnSuccess : kIOReturnIOError;
+    return kIOReturnSuccess;
 }
 
 bool NativeSwitchBlock::setup()
 {
+    switch_emmc_boot_marker(0, "XNU EMMC DRIVER START");
     if (!emmc.setup())
         panic("eMMC root: no unique valid APFS target on the initialized eMMC user area");
+    switch_emmc_boot_marker(1, "XNU EMMC APFS PARTITION FOUND");
     emmcLock = IOLockAlloc();
     if (!emmcLock)
         return false;
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
+    thread_t thread = THREAD_NULL;
+    if (kernel_thread_start(&NativeSwitchBlock::emmcWorker, this, &thread) != KERN_SUCCESS)
+        panic("eMMC root: could not start the I/O worker");
+    thread_deallocate(thread);
+    if (kernel_thread_start(&NativeSwitchBlock::emmcCompletionWorker, this, &thread) != KERN_SUCCESS)
+        panic("eMMC root: could not start the completion worker");
+    thread_deallocate(thread);
     return true;
 }
 
@@ -195,6 +263,7 @@ bool NativeSwitchBlock::setupSd()
         IOLockLock(emmcLock);
         emmcStopping = true;
         IOLockUnlock(emmcLock);
+        (void)emmcSync();
         return;
     }'''
         replace(driver, anchor, anchor + '\n' + guard)
@@ -208,6 +277,30 @@ bool NativeSwitchBlock::setupSd()
     replace(driver, anchor, anchor.replace('return shared ?', 'return (shared || owner->emmcLock) ?'))
     anchor = '    gOwner->reportState("root wait timed out");'
     replace(driver, anchor, '    if (!gOwner->emmcLock)\n    ' + anchor)
+
+
+def enable_root_trace(source):
+    panic_save = source / 'diagnostics/switch/SwitchPanicSave.c'
+    with panic_save.open('a') as out:
+        out.write(r'''
+
+// One-shot markers for this eMMC diagnostic build before graphics takes ownership.
+void switch_emmc_boot_marker(unsigned row, const char *message);
+void switch_emmc_boot_marker(unsigned row, const char *message)
+{
+    if (screen && row < 4) {
+        (void)switch_diag_text(screen, 16, 580 + row * 20, 704, message, 96, SWITCH_GREEN);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+}
+''')
+    root_boot = source / 'diagnostics/switch/SwitchRootBoot.c'
+    replace(root_boot, 'extern int switch_block_publish(void);',
+            'extern int switch_block_publish(void);\n'
+            'extern void switch_emmc_boot_marker(unsigned, const char *);')
+    replace(root_boot, '    switch_board_start();',
+            '    switch_emmc_boot_marker(3, "XNU ROOT BLOCK DEVICE PUBLISHED");\n'
+            '    switch_board_start();')
 
 
 if __name__ == '__main__':
