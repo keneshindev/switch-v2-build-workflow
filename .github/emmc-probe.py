@@ -11,7 +11,7 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source, root_driver):
+def main(source, root_driver, verbose_console):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -34,11 +34,27 @@ def main(source, root_driver):
     if text.count('#if LOAD_SD_REFERENCE\n') != 3:
         raise SystemExit('Unexpected SD reference checks in the loader')
     loader.write_text(text.replace('#if LOAD_SD_REFERENCE\n', '#if 0 /* eMMC probe build has no SD handoff */\n'))
+    if verbose_console:
+        replace(loader, '#if SWITCH_VERBOSE_CONSOLE\n',
+                '''        /* This diagnostic entry always starts XNU's text console. */
+        static const char console_args[] = "-v";
+        if (!verbose && switch_boot_args_append(
+                (volatile char *)(uintptr_t)(LOAD_ARGS + SWITCH_BOOT_ARGS_COMMAND_LINE),
+                console_args, sizeof(console_args), &verbose) != SWITCH_BOOT_ARGS_OK)
+            refuse(0x760 + SWITCH_BOOT_ARGS_TOO_LONG);
+''')
+        replace(loader, '''#else
+        (void)verbose;
+#endif
+    }
+#if LOAD_FULL_RAM''',
+                '''    }
+#if LOAD_FULL_RAM''')
 
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
     if root_driver:
         enable_root_driver(driver)
-        enable_root_trace(source)
+        enable_root_trace(source, verbose_console)
     else:
         install_probe(driver)
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
@@ -298,10 +314,25 @@ bool NativeSwitchBlock::setupSd()
     replace(driver, anchor, '    if (!gOwner->emmcLock)\n    ' + anchor)
 
 
-def enable_root_trace(source):
+def enable_root_trace(source, verbose_console):
     panic_save = source / 'diagnostics/switch/SwitchPanicSave.c'
     with panic_save.open('a') as out:
-        out.write(r'''
+        if verbose_console:
+            out.write(r'''
+
+/* Keep the native video console as the only framebuffer writer. */
+void switch_emmc_boot_stop_count(void);
+void switch_emmc_boot_stop_count(void) {}
+
+void switch_emmc_boot_marker(unsigned row, const char *message);
+void switch_emmc_boot_marker(unsigned row, const char *message)
+{
+    if (row != 8)
+        printf("%s\n", message);
+}
+''')
+        else:
+            out.write(r'''
 
 // Boot markers and a live I/O count before graphics takes ownership.
 static bool emmc_boot_count_stopped;
@@ -364,11 +395,18 @@ void switch_emmc_boot_marker(unsigned row, const char *message)
             '\tswitch_emmc_boot_marker(7, "XNU DATA MOUNTED");\n'
             '\tswitch_emmc_boot_stop_count();\n'
             '\tswitch_boot_steps_mark(&steps, "Data and its files");')
+    if verbose_console:
+        replace(launchd, '\tswitch_boot_steps_log(&steps, "before launchd");',
+                '\tswitch_emmc_boot_marker(7, "XNU PRE-LAUNCHD SETUP COMPLETE");\n'
+                '\tswitch_boot_steps_log(&steps, "before launchd");')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('source', type=Path)
     parser.add_argument('--root-driver', action='store_true')
+    parser.add_argument('--verbose-console', action='store_true')
     args = parser.parse_args()
-    main(args.source, args.root_driver)
+    if args.verbose_console and not args.root_driver:
+        parser.error('--verbose-console requires --root-driver')
+    main(args.source, args.root_driver, args.verbose_console)

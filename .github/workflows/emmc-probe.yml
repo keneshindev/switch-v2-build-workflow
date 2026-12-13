@@ -6,6 +6,10 @@ on:
         type: boolean
         description: Build the experimental eMMC APFS root driver
         default: false
+      verbose_console:
+        type: boolean
+        description: Force XNU's on-screen text console on the eMMC root build
+        default: false
 
 permissions:
   contents: read
@@ -22,12 +26,14 @@ jobs:
       - name: Prepare the probe source
         env:
           ROOT_DRIVER: ${{ inputs.root_driver }}
+          VERBOSE_CONSOLE: ${{ inputs.verbose_console }}
         run: |
           git init source
           git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
           git -C source switch --detach FETCH_HEAD
           args=()
           if [[ $ROOT_DRIVER == true ]]; then args+=(--root-driver); fi
+          if [[ $VERBOSE_CONSOLE == true ]]; then args+=(--verbose-console); fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
