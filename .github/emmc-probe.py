@@ -11,7 +11,7 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source, root_driver, verbose_console):
+def main(source, root_driver, verbose_console, multiblock):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -53,7 +53,7 @@ def main(source, root_driver, verbose_console):
 
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
     if root_driver:
-        enable_root_driver(driver)
+        enable_root_driver(driver, multiblock)
         enable_root_trace(source, verbose_console)
     else:
         install_probe(driver)
@@ -126,13 +126,14 @@ bool NativeSwitchBlock::setup()
     probeEmmcGpt();''')
 
 
-def enable_root_driver(driver):
+def enable_root_driver(driver, multiblock):
     code = Path(__file__).with_name('emmc-root.inc').read_text()
     anchor = 'class NativeSwitchBlock;'
-    replace(driver, anchor, code + '\n' + anchor)
+    replace(driver, anchor, f'#define SWITCH_EMMC_MULTIBLOCK {int(multiblock)}\n' + code + '\n' + anchor)
     anchor = '    void publishFiles();\n'
     replace(driver, anchor, '''    SwitchEmmcRoot emmc;
     IOLock *emmcLock = nullptr;
+    uint8_t *emmcBuffer = nullptr;
     EmmcRequest *emmcHead = nullptr, *emmcTail = nullptr;
     EmmcRequest *emmcDone = nullptr, *emmcDoneTail = nullptr;
     uint64_t emmcSubmitted = 0, emmcFinished = 0;
@@ -181,7 +182,7 @@ def enable_root_driver(driver):
 void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
 {
     auto *self = static_cast<NativeSwitchBlock *>(context);
-    uint8_t bytes[kSector];
+    auto *bytes = self->emmcBuffer;
     bool first = true;
     uint64_t readSectors = 0, writtenSectors = 0;
     uint64_t displayDeadline = 0;
@@ -193,14 +194,17 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
         IOLockUnlock(self->emmcLock);
         while (request->done < request->count) {
             const uint64_t offset = request->done * kSector;
+            const uint64_t remaining = request->count - request->done;
+            const uint16_t blocks = remaining < kEmmcBatch ? static_cast<uint16_t>(remaining) : kEmmcBatch;
+            const uint32_t length = blocks * kSector;
             auto *buffer = request->buffer;
-            if ((request->write && buffer->readBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes)) ||
-                !self->emmc.transfer(request->lba + request->done, request->write, bytes) ||
-                (!request->write && buffer->writeBytes(offset, bytes, sizeof(bytes)) != sizeof(bytes))) {
+            if ((request->write && buffer->readBytes(offset, bytes, length) != length) ||
+                !self->emmc.transfer(request->lba + request->done, blocks, request->write, bytes) ||
+                (!request->write && buffer->writeBytes(offset, bytes, length) != length)) {
                 request->status = kIOReturnIOError;
                 break;
             }
-            ++request->done;
+            request->done += blocks;
         }
         if (first) {
             switch_emmc_boot_marker(2, request->status == kIOReturnSuccess ?
@@ -274,6 +278,14 @@ bool NativeSwitchBlock::setup()
     emmcLock = IOLockAlloc();
     if (!emmcLock)
         return false;
+    emmcBuffer = static_cast<uint8_t *>(IOMalloc(kEmmcBatch * kSector));
+    if (!emmcBuffer) {
+        IOLockFree(emmcLock);
+        emmcLock = nullptr;
+        return false;
+    }
+    if (kEmmcBatch > 1)
+        printf("eMMC: using up to %u sectors per PIO transfer\n", static_cast<unsigned>(kEmmcBatch));
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
     thread_t thread = THREAD_NULL;
@@ -406,7 +418,8 @@ if __name__ == '__main__':
     parser.add_argument('source', type=Path)
     parser.add_argument('--root-driver', action='store_true')
     parser.add_argument('--verbose-console', action='store_true')
+    parser.add_argument('--multiblock', action='store_true')
     args = parser.parse_args()
-    if args.verbose_console and not args.root_driver:
-        parser.error('--verbose-console requires --root-driver')
-    main(args.source, args.root_driver, args.verbose_console)
+    if (args.verbose_console or args.multiblock) and not args.root_driver:
+        parser.error('--verbose-console and --multiblock require --root-driver')
+    main(args.source, args.root_driver, args.verbose_console, args.multiblock)

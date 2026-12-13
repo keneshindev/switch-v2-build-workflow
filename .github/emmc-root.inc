@@ -4,6 +4,7 @@ namespace {
 constexpr uint64_t kEmmcPage = 0x700b0000;
 constexpr uint32_t kEmmcControllerOffset = 0x600;
 constexpr uint32_t kEmmcSector = 512;
+constexpr uint16_t kEmmcBatch = SWITCH_EMMC_MULTIBLOCK ? 32 : 1;
 constexpr uint32_t kEmmcRca = 1u << 16;
 constexpr uint32_t kEmmcR1Error = 0xfdffe008u;
 constexpr uint32_t kEmmcReadyTransfer = 0x900;
@@ -49,7 +50,7 @@ struct SwitchEmmcRoot {
     uint32_t capacity = 0;
     bool failed = false;
 
-    bool waitStatus(uint32_t bit) const
+    bool waitStatus(uint32_t bit, uint32_t presentBit = 0) const
     {
         constexpr uint32_t error = 1u << 15;
         // Status includes errors even if the requested completion bit never arrives.
@@ -59,7 +60,7 @@ struct SwitchEmmcRoot {
             const uint32_t status = switch_mmio_read32(host, 0x30);
             if (status & error)
                 return false;
-            if (status & bit)
+            if (presentBit ? (switch_mmio_read32(host, 0x24) & presentBit) : (status & bit))
                 return true;
             if (mach_absolute_time() >= deadline)
                 return false;
@@ -97,30 +98,46 @@ struct SwitchEmmcRoot {
         }
     }
 
-    bool sector(uint16_t index, uint32_t argument, uint8_t *bytes, bool write)
+    bool transferBlocks(uint16_t index, uint32_t argument, uint16_t count, uint8_t *bytes, bool write)
     {
         constexpr uint32_t readReady = 1u << 5, writeReady = 1u << 4;
         constexpr uint16_t dataR1 = 0x3a;
+        constexpr uint16_t multiBlock = (1u << 5) | (1u << 1);
         if (!switch_mmio_wait32(host, 0x24, 3, 0, kEmmcTimeoutUs))
             return false;
+        if (count > 1) {
+            // Explicit CMD23 closes the transfer at the card after this many blocks.
+            // The host has the same count and does not issue an automatic stop.
+            uint32_t r1 = 0;
+            if (!command(23, count, r1))
+                return false;
+        }
         switch_mmio_write32(host, 0x30, 0xffffffff);
         switch_mmio_write16(host, 0x04, kEmmcSector);
-        switch_mmio_write16(host, 0x06, 1);
+        switch_mmio_write16(host, 0x06, count);
         switch_mmio_write32(host, 0x08, argument);
-        switch_mmio_write16(host, 0x0c, write ? 0 : (1u << 4));
+        switch_mmio_write16(host, 0x0c, (write ? 0 : (1u << 4)) | (count > 1 ? multiBlock : 0));
         switch_mmio_write16(host, 0x0e, static_cast<uint16_t>((index << 8) | dataR1));
         const uint32_t readyBit = write ? writeReady : readReady;
-        if (!waitStatus(1) || (switch_mmio_read32(host, 0x10) & kEmmcR1Error) || !waitStatus(readyBit))
+        // Once a multi-block transfer starts, the FIFO may stay ready across
+        // adjacent blocks without another buffer-ready interrupt edge.
+        const uint32_t presentBit = count > 1 ? (write ? (1u << 10) : (1u << 11)) : 0;
+        if (!waitStatus(1) || (switch_mmio_read32(host, 0x10) & kEmmcR1Error))
             return false;
-        switch_mmio_write32(host, 0x30, readyBit);
-        for (uint32_t offset = 0; offset < kEmmcSector; offset += sizeof(uint32_t)) {
-            uint32_t word;
-            if (write) {
-                memcpy(&word, bytes + offset, sizeof(word));
-                switch_mmio_write32(host, 0x20, word);
-            } else {
-                word = switch_mmio_read32(host, 0x20);
-                memcpy(bytes + offset, &word, sizeof(word));
+        for (uint16_t block = 0; block < count; ++block) {
+            if (!waitStatus(readyBit, presentBit))
+                return false;
+            switch_mmio_write32(host, 0x30, readyBit);
+            auto *sector = bytes + block * kEmmcSector;
+            for (uint32_t offset = 0; offset < kEmmcSector; offset += sizeof(uint32_t)) {
+                uint32_t word;
+                if (write) {
+                    memcpy(&word, sector + offset, sizeof(word));
+                    switch_mmio_write32(host, 0x20, word);
+                } else {
+                    word = switch_mmio_read32(host, 0x20);
+                    memcpy(sector + offset, &word, sizeof(word));
+                }
             }
         }
         return waitStatus(2) && (!write || ready());
@@ -129,7 +146,7 @@ struct SwitchEmmcRoot {
     static int readGpt(void *context, uint64_t lba, uint8_t *bytes)
     {
         auto &device = *static_cast<SwitchEmmcRoot *>(context);
-        return lba >= device.capacity || !device.sector(17, static_cast<uint32_t>(lba), bytes, false);
+        return lba >= device.capacity || !device.transferBlocks(17, static_cast<uint32_t>(lba), 1, bytes, false);
     }
 
     bool setup()
@@ -144,7 +161,7 @@ struct SwitchEmmcRoot {
         switch_mmio_write32(host, 0x38, 0);
         switch_mmio_write32(host, 0x34, 0x01ff8033);
         uint8_t bytes[kEmmcSector];
-        if (!ready() || !sector(8, 0, bytes, false))
+        if (!ready() || !transferBlocks(8, 0, 1, bytes, false))
             return false;
         // Require 512-byte user-area sectors, a disabled volatile write cache, and no active command queue.
         if ((bytes[179] & 7) || bytes[61] || bytes[33] || (bytes[15] & 1))
@@ -172,11 +189,12 @@ struct SwitchEmmcRoot {
         return true;
     }
 
-    bool transfer(uint64_t lba, bool write, uint8_t *bytes)
+    bool transfer(uint64_t lba, uint16_t count, bool write, uint8_t *bytes)
     {
-        if (failed || !window.contains(lba, 1))
+        if (failed || !count || count > kEmmcBatch || !window.contains(lba, count))
             return false;
-        failed = !sector(write ? 24 : 17, static_cast<uint32_t>(lba), bytes, write);
+        const uint16_t commandIndex = write ? (count > 1 ? 25 : 24) : (count > 1 ? 18 : 17);
+        failed = !transferBlocks(commandIndex, static_cast<uint32_t>(lba), count, bytes, write);
         return !failed;
     }
 };

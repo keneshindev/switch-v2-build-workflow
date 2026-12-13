@@ -10,6 +10,10 @@ on:
         type: boolean
         description: Force XNU's on-screen text console on the eMMC root build
         default: false
+      multiblock:
+        type: boolean
+        description: Enable experimental multi-sector eMMC transfers
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +31,7 @@ jobs:
         env:
           ROOT_DRIVER: ${{ inputs.root_driver }}
           VERBOSE_CONSOLE: ${{ inputs.verbose_console }}
+          MULTIBLOCK: ${{ inputs.multiblock }}
         run: |
           git init source
           git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
@@ -34,6 +39,7 @@ jobs:
           args=()
           if [[ $ROOT_DRIVER == true ]]; then args+=(--root-driver); fi
           if [[ $VERBOSE_CONSOLE == true ]]; then args+=(--verbose-console); fi
+          if [[ $MULTIBLOCK == true ]]; then args+=(--multiblock); fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
