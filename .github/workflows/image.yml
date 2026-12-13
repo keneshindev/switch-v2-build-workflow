@@ -116,6 +116,31 @@ jobs:
                   raise SystemExit('The image compose detach calls differ from the expected revision')
               source = source.replace(original, f'disks.detach({variable}, log)')
           compose.write_text(source)
+          disks = Path('source/tools/install/disks.py')
+          source = disks.read_text()
+          original = (
+              '    try:\n'
+              "        host.run('hdiutil', 'detach', disk, log=log)\n"
+              '    except host.HostError as refused:\n'
+              '        if log:\n'
+              "            log(f'{disk}: detach refused, forcing it ({refused})')\n"
+              "        host.run('hdiutil', 'detach', '-force', disk, log=log)"
+          )
+          replacement = (
+              '    for delay in (1, 2, 4, 8, 16):\n'
+              '        try:\n'
+              "            host.run('diskutil', 'eject', disk, log=log)\n"
+              '            return\n'
+              '        except host.HostError as error:\n'
+              '            detail = str(error).lower()\n'
+              '            if not any(stall in detail for stall in ("busy", "could not be unmounted", "dissented")):\n'
+              '                raise\n'
+              '            time.sleep(delay)\n'
+              "    host.run('diskutil', 'eject', 'force', disk, log=log)"
+          )
+          if source.count(original) != 1:
+              raise SystemExit('The scratch-disk detach helper differs from the expected revision')
+          disks.write_text(source.replace(original, replacement))
           PY
           df -h .
       - name: Select the available Xcode
