@@ -167,6 +167,8 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
     auto *self = static_cast<NativeSwitchBlock *>(context);
     uint8_t bytes[kSector];
     bool first = true;
+    uint64_t readSectors = 0, writtenSectors = 0;
+    uint64_t displayDeadline = 0;
     for (;;) {
         IOLockLock(self->emmcLock);
         while (!self->emmcHead)
@@ -193,6 +195,16 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
             panic("eMMC: %s at LBA %llu failed, host status %#x response %#x",
                   request->write ? "write" : "read", request->lba + request->done,
                   switch_mmio_read32(self->emmc.host, 0x30), switch_mmio_read32(self->emmc.host, 0x10));
+        if (request->write)
+            writtenSectors += request->done;
+        else
+            readSectors += request->done;
+        if (mach_absolute_time() >= displayDeadline) {
+            char counts[88];
+            snprintf(counts, sizeof(counts), "eMMC sectors read %llu written %llu", readSectors, writtenSectors);
+            switch_emmc_boot_marker(8, counts);
+            clock_interval_to_deadline(5000, kMillisecondScale, &displayDeadline);
+        }
         IOLockLock(self->emmcLock);
         ++self->emmcFinished;
         emmcEnqueue(self->emmcDone, self->emmcDoneTail, request);
@@ -205,6 +217,7 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
 void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
 {
     auto *self = static_cast<NativeSwitchBlock *>(context);
+    bool first = true;
     for (;;) {
         IOLockLock(self->emmcLock);
         while (!self->emmcDone)
@@ -212,8 +225,14 @@ void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
         auto *request = emmcDequeue(self->emmcDone, self->emmcDoneTail);
         IOLockUnlock(self->emmcLock);
         const IOStorageCompletion completion = request->completion;
+        if (first)
+            switch_emmc_boot_marker(9, "XNU EMMC FIRST CALLBACK ENTER");
         if (completion.action)
             completion.action(completion.target, completion.parameter, request->status, request->done * kSector);
+        if (first) {
+            switch_emmc_boot_marker(9, "XNU EMMC FIRST CALLBACK RETURN");
+            first = false;
+        }
         request->buffer->release();
         IOFree(request, sizeof(*request));
     }
@@ -284,12 +303,28 @@ def enable_root_trace(source):
     with panic_save.open('a') as out:
         out.write(r'''
 
-// One-shot markers for this eMMC diagnostic build before graphics takes ownership.
+// Boot markers and a live I/O count before graphics takes ownership.
+static bool emmc_boot_count_stopped;
+void switch_emmc_boot_stop_count(void);
+void switch_emmc_boot_stop_count(void)
+{
+    __atomic_store_n(&emmc_boot_count_stopped, true, __ATOMIC_RELAXED);
+}
+
 void switch_emmc_boot_marker(unsigned row, const char *message);
 void switch_emmc_boot_marker(unsigned row, const char *message)
 {
-    if (screen && row < 4) {
-        (void)switch_diag_text(screen, 16, 580 + row * 20, 704, message, 96, SWITCH_GREEN);
+    if (screen && row < 10 &&
+        (row != 8 || !__atomic_load_n(&emmc_boot_count_stopped, __ATOMIC_RELAXED))) {
+        const unsigned y = row < 4 ? 580 + row * 20 : 400 + (row - 4) * 20;
+        char line[64];
+        unsigned i = 0;
+        for (; i < sizeof(line) - 1 && message[i]; ++i)
+            line[i] = message[i];
+        for (; i < sizeof(line) - 1; ++i)
+            line[i] = ' ';
+        line[i] = 0;
+        (void)switch_diag_text(screen, 16, y, 704, line, sizeof(line), SWITCH_GREEN);
         __asm__ volatile("dsb sy" ::: "memory");
     }
 }
@@ -301,6 +336,34 @@ void switch_emmc_boot_marker(unsigned row, const char *message)
     replace(root_boot, '    switch_board_start();',
             '    switch_emmc_boot_marker(3, "XNU ROOT BLOCK DEVICE PUBLISHED");\n'
             '    switch_board_start();')
+    bsd_boot = source / 'kernel/switch/boot/bsd_init.c'
+    replace(bsd_boot, 'void switch_boot_mountroot_begin(void)\n{',
+            'extern void switch_emmc_boot_marker(unsigned, const char *);\n\n'
+            'void switch_boot_mountroot_begin(void)\n{\n'
+            '    switch_emmc_boot_marker(6, "XNU APFS ROOT MOUNT ENTER");')
+    replace(bsd_boot, '    switch_root_event(7, err, 0);',
+            '    switch_emmc_boot_marker(6, err ? "XNU APFS ROOT MOUNT FAILED" : "XNU APFS ROOT MOUNTED");\n'
+            '    switch_root_event(7, err, 0);')
+    bsd_find = source / 'kernel/xnu-10063.141.1/iokit/bsddev/IOKitBSDInit.cpp'
+    finder = 'IOFindBSDRoot( char * rootName, unsigned int rootNameSize,\n    dev_t * root, u_int32_t * oflags )\n{'
+    replace(bsd_find, 'kern_return_t\n' + finder,
+            'extern "C" void switch_emmc_boot_marker(unsigned, const char *);\n\nkern_return_t\n' + finder +
+            '\n\tswitch_emmc_boot_marker(4, "XNU WAITING FOR ROOT VOLUME");')
+    replace(bsd_find, '\tif (service && mediaProperty) {',
+            '\tif (service)\n\t\tswitch_emmc_boot_marker(5, "XNU ROOT VOLUME MATCHED");\n'
+            '\tif (service && mediaProperty) {')
+    launchd = source / 'kernel/xnu-10063.141.1/bsd/kern/kern_exec.c'
+    entry = 'void\nload_init_program(proc_t p)\n{'
+    replace(launchd, entry, 'extern void switch_emmc_boot_marker(unsigned, const char *);\n'
+            'extern void switch_emmc_boot_stop_count(void);\n\n' + entry +
+            '\n\tswitch_emmc_boot_marker(7, "XNU PREPARING LAUNCHD");')
+    replace(launchd, '\tswitch_boot_steps_mark(&steps, "cryptexes");',
+            '\tswitch_emmc_boot_marker(7, "XNU SYSTEMOS MOUNTED");\n'
+            '\tswitch_boot_steps_mark(&steps, "cryptexes");')
+    replace(launchd, '\tswitch_boot_steps_mark(&steps, "Data and its files");',
+            '\tswitch_emmc_boot_marker(7, "XNU DATA MOUNTED");\n'
+            '\tswitch_emmc_boot_stop_count();\n'
+            '\tswitch_boot_steps_mark(&steps, "Data and its files");')
 
 
 if __name__ == '__main__':
