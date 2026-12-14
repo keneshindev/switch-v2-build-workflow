@@ -163,7 +163,7 @@ jobs:
             //kernel:kernel_unprelinked
       - name: Encrypt the kernel cache
         id: seal-cache
-        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.kernel-cache.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true' }}
         env:
           CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
         run: |
@@ -184,7 +184,7 @@ jobs:
           mv "$RUNNER_TEMP/kernel-cache.new" "$RUNNER_TEMP/kernel-cache.tar.gz.age"
           echo 'save=true' >> "$GITHUB_OUTPUT"
       - name: Save the encrypted kernel cache
-        if: steps.seal-cache.outputs.save == 'true'
+        if: ${{ !cancelled() && steps.seal-cache.outputs.save == 'true' }}
         uses: actions/cache/save@v6.1.0
         with:
           path: ${{ runner.temp }}/kernel-cache.tar.gz.age

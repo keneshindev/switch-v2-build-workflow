@@ -67,6 +67,14 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
 
 
 def enable_boot_recordings(source):
+    legacy_display = source / 'drivers/NativeMobileDisplay/NativeLegacyDisplay.cpp'
+    replace(legacy_display, '\n// A dump stops every CPU and writes 16 MiB or more: only a gross miss earns one.\n'
+            'constexpr uint32_t kRecorderLatePeriods = 6;\n', '\n')
+    replace(legacy_display, '#if SWITCH_RECORDER\n            if (judged.slow && periods >= kRecorderLatePeriods',
+            '#if SWITCH_RECORDER\n'
+            '            // Only a gross miss earns a capture, which pauses every CPU.\n'
+            '            constexpr uint32_t kRecorderLatePeriods = 6;\n'
+            '            if (judged.slow && periods >= kRecorderLatePeriods')
     recorder = source / 'kernel/switch/recorder/recorder.c'
     replace(recorder, 'void switch_recorder_start(void)\n', '''static void switch_recorder_boot_mark(void *delay, __unused void *unused)
 {
