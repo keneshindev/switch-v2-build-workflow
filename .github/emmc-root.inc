@@ -53,8 +53,11 @@ struct SwitchEmmcRoot {
     bool waitStatus(uint32_t bit, uint32_t presentBit = 0) const
     {
         constexpr uint32_t error = 1u << 15;
+        constexpr uint32_t fastPollUs = 75;
         // Status includes errors even if the requested completion bit never arrives.
-        uint64_t deadline = 0;
+        uint64_t deadline = 0, fastPollEnd = 0;
+        if (SWITCH_EMMC_MULTIBLOCK)
+            clock_interval_to_deadline(fastPollUs, NSEC_PER_USEC, &fastPollEnd);
         clock_interval_to_deadline(kEmmcTimeoutUs, NSEC_PER_USEC, &deadline);
         for (;;) {
             const uint32_t status = switch_mmio_read32(host, 0x30);
@@ -62,8 +65,12 @@ struct SwitchEmmcRoot {
                 return false;
             if (presentBit ? (switch_mmio_read32(host, 0x24) & presentBit) : (status & bit))
                 return true;
-            if (mach_absolute_time() >= deadline)
+            const uint64_t now = mach_absolute_time();
+            if (now >= deadline)
                 return false;
+            // Adjacent FIFO blocks often become ready in less than a scheduler tick.
+            if (now < fastPollEnd)
+                continue;
             IOSleep(1);
         }
     }

@@ -43,6 +43,7 @@ jobs:
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
+        id: xcode
         run: |
           for version in 27C5035i 27B52; do
             for app in /Applications/Xcode*.app; do
@@ -50,6 +51,7 @@ jobs:
                 developer_dir="$(cd "$app" && pwd -P)/Contents/Developer"
                 DEVELOPER_DIR="$developer_dir" xcodebuild -version
                 printf 'DEVELOPER_DIR=%s\n' "$developer_dir" >> "$GITHUB_ENV"
+                printf 'build=%s\n' "$version" >> "$GITHUB_OUTPUT"
                 if [[ $version == 27B52 ]]; then
                   printf 'SWITCH_ALLOW_UNPINNED_XCODE=1\n' >> "$GITHUB_ENV"
                 fi
@@ -79,14 +81,73 @@ jobs:
           archive="$RUNNER_TEMP/age-v1.4.0-darwin-arm64.tar.gz"
           curl --retry 2 -fsSL https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o "$archive"
           printf '%s  %s\n' 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 "$archive" | shasum -a 256 -c -
-          tar -xf "$archive" -C "$RUNNER_TEMP" age/age
+          tar -xf "$archive" -C "$RUNNER_TEMP" age/age age/age-keygen
           printf 'recipient check\n' | "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" >/dev/null
+      - name: Restore the encrypted kernel cache
+        id: kernel-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/kernel-cache.tar.gz.age
+          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}
+          restore-keys: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-
+      - name: Open the encrypted kernel cache
+        env:
+          CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kernel-cache"
+          archive="$RUNNER_TEMP/kernel-cache.tar.gz.age"
+          if [[ ! -s $archive || -z $CACHE_IDENTITY ]]; then exit 0; fi
+          umask 077
+          identity=$(mktemp)
+          trap 'rm -f -- "$identity"' EXIT
+          printf '%s\n' "$CACHE_IDENTITY" > "$identity"
+          if ! "$RUNNER_TEMP/age/age" -d -i "$identity" "$archive" |
+              gzip -dc | tar -xf - -C "$RUNNER_TEMP/kernel-cache"; then
+            echo '::warning::Encrypted cache restore failed. This build will compile from scratch.'
+            mv "$RUNNER_TEMP/kernel-cache" "$RUNNER_TEMP/kernel-cache-invalid"
+            mkdir "$RUNNER_TEMP/kernel-cache"
+          fi
+      - name: Compile the iPadOS 17 kernel
+        working-directory: source
+        run: |
+          bazelisk --output_user_root="$RUNNER_TEMP/bazel" build \
+            --config=release --jobs=4 --noshow_progress --output_filter='^$' \
+            --strategy=BootstrapSources=local --strategy=BootstrapPayload=local \
+            --disk_cache="$RUNNER_TEMP/kernel-cache" \
+            --experimental_disk_cache_gc_max_size=2G \
+            //kernel:kernel_unprelinked
+      - name: Encrypt the kernel cache
+        id: seal-cache
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
+        env:
+          CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
+        run: |
+          if [[ -z $CACHE_IDENTITY ]]; then exit 0; fi
+          # Save only encrypted cache data, and keep its footprint bounded.
+          size_kib=$(du -sk "$RUNNER_TEMP/kernel-cache" | awk '{print $1}')
+          if ((size_kib == 0 || size_kib > 2621440)); then
+            echo "::notice::Kernel cache size ${size_kib} KiB is outside the upload limit."
+            exit 0
+          fi
+          umask 077
+          identity=$(mktemp)
+          trap 'rm -f -- "$identity"' EXIT
+          printf '%s\n' "$CACHE_IDENTITY" > "$identity"
+          recipient=$("$RUNNER_TEMP/age/age-keygen" -y "$identity")
+          tar -cf - -C "$RUNNER_TEMP/kernel-cache" . | gzip -1 |
+            "$RUNNER_TEMP/age/age" -r "$recipient" -o "$RUNNER_TEMP/kernel-cache.new"
+          mv "$RUNNER_TEMP/kernel-cache.new" "$RUNNER_TEMP/kernel-cache.tar.gz.age"
+          echo 'save=true' >> "$GITHUB_OUTPUT"
+      - name: Save the encrypted kernel cache
+        if: steps.seal-cache.outputs.save == 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/kernel-cache.tar.gz.age
+          key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
       - name: Build the iPadOS 17 eMMC probe boot file
         working-directory: source
         run: |
-          flags=(--config=release --jobs=4 --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
-          bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
-            //drivers/NativeSwitchBlock:NativeSwitchBlock
+          flags=(--config=release --jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
             --output_groups=emmc_probe //boot:package
           probe=$(find -L bazel-bin/boot -type f -name bl33.bin -print -quit)
