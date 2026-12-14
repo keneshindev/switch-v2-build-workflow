@@ -75,6 +75,17 @@ def enable_boot_recordings(source):
             '            // Only a gross miss earns a capture, which pauses every CPU.\n'
             '            constexpr uint32_t kRecorderLatePeriods = 6;\n'
             '            if (judged.slow && periods >= kRecorderLatePeriods')
+    store = source / 'kernel/switch/recorder/store.c'
+    replace(store, '    const int iopol = proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL);',
+            '''    thread_t thread = current_thread();
+    const int io_tier = proc_get_thread_policy(thread, TASK_POLICY_INTERNAL, TASK_POLICY_IO);
+    const int io_passive = proc_get_thread_policy(thread, TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO);''')
+    replace(store, '    proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL, IOPOL_THROTTLE);',
+            '    proc_set_thread_policy(thread, TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL, IOPOL_THROTTLE);')
+    replace(store, '    proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL, iopol);',
+            '''    // IOPOL_DEFAULT from the getter is not accepted by proc_iopol_to_tier().
+    proc_set_thread_policy(thread, TASK_POLICY_INTERNAL, TASK_POLICY_IO, io_tier);
+    proc_set_thread_policy(thread, TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO, io_passive);''')
     recorder = source / 'kernel/switch/recorder/recorder.c'
     replace(recorder, 'void switch_recorder_start(void)\n', '''static void switch_recorder_boot_mark(void *delay, __unused void *unused)
 {
