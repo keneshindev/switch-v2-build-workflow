@@ -59,11 +59,37 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
             enable_warm_reset_trace(source)
         if flight_recorder:
             enable_boot_recordings(source)
+            package_recorder_with_release_userspace(source)
     else:
         install_probe(driver)
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
             '            boot_script = depset([script_text]),\n'
             '            emmc_probe = depset([bl33]),')
+
+
+def package_recorder_with_release_userspace(source):
+    package = source / 'boot/defs.bzl'
+    marker = '# Xcode\'s tools: macOS only, here or on a Mac remote worker with the same Xcode'
+    replace(package, marker, '''# Only the kernel changes profile. Keep the userspace artifacts and trust inputs
+# in the release configuration used to install the eMMC image.
+def _recorder_kernel_config(_settings, _attr):
+    return {
+        "//bazel:profile": "debug",
+        "//command_line_option:compilation_mode": "fastbuild",
+    }
+
+_recorder_kernel = transition(
+    implementation = _recorder_kernel_config,
+    inputs = [],
+    outputs = ["//bazel:profile", "//command_line_option:compilation_mode"],
+)
+
+''' + marker)
+    replace(package, '        "kernel": attr.label(mandatory = True, allow_single_file = True),',
+            '''        "kernel": attr.label(mandatory = True, allow_single_file = True, cfg = _recorder_kernel),
+        "_allowlist_function_transition": attr.label(
+            default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
+        ),''')
 
 
 def enable_boot_recordings(source):

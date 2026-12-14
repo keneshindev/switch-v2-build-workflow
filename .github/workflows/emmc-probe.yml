@@ -193,7 +193,7 @@ jobs:
         working-directory: source
         run: |
           flags=(--config=release)
-          if [[ $FLIGHT_RECORDER == true ]]; then flags=(--config=debug --//kernel:recorder); fi
+          if [[ $FLIGHT_RECORDER == true ]]; then flags+=(--//kernel:recorder); fi
           flags+=(--jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
             --output_groups=emmc_probe //boot:package
