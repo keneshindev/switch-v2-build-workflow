@@ -14,6 +14,10 @@ on:
         type: boolean
         description: Enable experimental multi-sector eMMC transfers
         default: false
+      warm_reset_trace:
+        type: boolean
+        description: Mark a panic for Hekate and test the direct warm reset path
+        default: false
       cache_seed_run:
         type: string
         description: Optional active run ID to wait for before restoring its kernel cache
@@ -62,6 +66,7 @@ jobs:
           ROOT_DRIVER: ${{ inputs.root_driver }}
           VERBOSE_CONSOLE: ${{ inputs.verbose_console }}
           MULTIBLOCK: ${{ inputs.multiblock }}
+          WARM_RESET_TRACE: ${{ inputs.warm_reset_trace }}
         run: |
           git init source
           git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
@@ -70,6 +75,7 @@ jobs:
           if [[ $ROOT_DRIVER == true ]]; then args+=(--root-driver); fi
           if [[ $VERBOSE_CONSOLE == true ]]; then args+=(--verbose-console); fi
           if [[ $MULTIBLOCK == true ]]; then args+=(--multiblock); fi
+          if [[ $WARM_RESET_TRACE == true ]]; then args+=(--warm-reset-trace); fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
@@ -118,7 +124,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/kernel-cache.tar.gz.age
-          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}
+          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}-${{ inputs.warm_reset_trace }}
           restore-keys: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-
       - name: Open the encrypted kernel cache
         env:

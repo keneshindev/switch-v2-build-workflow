@@ -11,7 +11,7 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source, root_driver, verbose_console, multiblock):
+def main(source, root_driver, verbose_console, multiblock, warm_reset_trace):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -55,6 +55,8 @@ def main(source, root_driver, verbose_console, multiblock):
     if root_driver:
         enable_root_driver(driver, multiblock, verbose_console)
         enable_root_trace(source, verbose_console)
+        if warm_reset_trace:
+            enable_warm_reset_trace(source)
     else:
         install_probe(driver)
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
@@ -586,6 +588,39 @@ void switch_emmc_boot_marker(unsigned row, const char *message)
                 '\tswitch_boot_steps_log(&steps, "before launchd");')
 
 
+def enable_warm_reset_trace(source):
+    panic = source / 'diagnostics/switch/SwitchPanicSave.c'
+    replace(panic, 'static unsigned save_on, hekate_on, reboot_s;',
+            'static unsigned save_on, hekate_on = 1, reboot_s;')
+    replace(panic, 'static void __attribute__((noreturn)) pmc_reset(void)',
+            'static void __attribute__((noreturn)) pmc_reset(bool try_direct)')
+    start = '    register uint64_t x0 __asm__("x0") = PSCI_SYSTEM_RESET;'
+    end = '                       "x16", "x17", "memory");'
+    text = panic.read_text()
+    first = text.index(start)
+    last = text.index(end, first) + len(end)
+    smc = text[first:last]
+    replace(panic, smc, '    if (!try_direct || !car) {\n' +
+            '\n'.join('    ' + line for line in smc.splitlines()) + '\n    }')
+    text = panic.read_text()
+    if text.count('    pmc_reset();') != 2:
+        raise SystemExit('Unexpected panic reset call sites')
+    panic.write_text(text.replace('    pmc_reset();', '    pmc_reset(false);'))
+    replace(panic, '    switch_power_trail_flag_now(SWITCH_MARK_FLAG_PANIC_RESET);\n    pmc_reset(false);',
+            '    switch_power_trail_flag_now(SWITCH_MARK_FLAG_PANIC_RESET);\n'
+            '    const char *reset_line = car ? "Requesting direct warm reset; Hekate panic dump marked." :\n'
+            '                                   "Requesting firmware warm reset; Hekate panic dump marked.";\n'
+            '    if (screen_taken) {\n'
+            '        clear_rows(ROWS - 1, ROWS);\n'
+            '        drawz(ROWS - 1, ROWS, reset_line, SWITCH_GREEN);\n'
+            '        drain();\n'
+            '    } else {\n'
+            '        kdb_printf_unbuffered("%s\\n", reset_line);\n'
+            '    }\n'
+            '    wait_us(1000000);\n'
+            '    pmc_reset(true);')
+
+
 def enable_media_read_trace(source):
     vnode_ops = source / 'kernel/xnu-10063.141.1/bsd/vfs/vfs_vnops.c'
     replace(vnode_ops, '#include <sys/systm.h>\n',
@@ -665,7 +700,10 @@ if __name__ == '__main__':
     parser.add_argument('--root-driver', action='store_true')
     parser.add_argument('--verbose-console', action='store_true')
     parser.add_argument('--multiblock', action='store_true')
+    parser.add_argument('--warm-reset-trace', action='store_true')
     args = parser.parse_args()
     if (args.verbose_console or args.multiblock) and not args.root_driver:
         parser.error('--verbose-console and --multiblock require --root-driver')
-    main(args.source, args.root_driver, args.verbose_console, args.multiblock)
+    if args.warm_reset_trace and not args.verbose_console:
+        parser.error('--warm-reset-trace requires --verbose-console')
+    main(args.source, args.root_driver, args.verbose_console, args.multiblock, args.warm_reset_trace)
