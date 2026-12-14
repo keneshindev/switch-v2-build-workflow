@@ -284,6 +284,14 @@ void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
 }
 
 #if SWITCH_EMMC_TRACE_IO
+static char emmcTraceSample[2][224];
+static unsigned emmcTraceSlot;
+
+extern "C" const char *switch_emmc_trace_last(void)
+{
+    return emmcTraceSample[__atomic_load_n(&emmcTraceSlot, __ATOMIC_ACQUIRE)];
+}
+
 void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
 {
     auto *self = static_cast<NativeSwitchBlock *>(context);
@@ -306,12 +314,17 @@ void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
         previousFinished = self->emmcFinished;
         previousCallbacks = self->emmcCallbacksReturned;
         IOLockUnlock(self->emmcLock);
-        if ((samples <= 72 && samples % 6 == 0) || ioStalled || callbacksStalled ||
+        const unsigned slot = 1u ^ __atomic_load_n(&emmcTraceSlot, __ATOMIC_RELAXED);
+        auto &line = emmcTraceSample[slot];
+        snprintf(line, sizeof(line),
+                 "eMMC trace: %llu I/O done, %llu callbacks returned; I/O pending %llu, "
+                 "active %llu ms (LBA %llu); callbacks pending %llu, active %llu ms (LBA %llu)",
+                 previousFinished, previousCallbacks, pendingIo, ioMs, ioLba,
+                 pendingCallbacks, callbackMs, callbackLba);
+        __atomic_store_n(&emmcTraceSlot, slot, __ATOMIC_RELEASE);
+        if (samples == 1 || (samples <= 72 && samples % 6 == 0) || ioStalled || callbacksStalled ||
             ioMs >= 2000 || callbackMs >= 2000) {
-            printf("eMMC trace: %llu I/O done, %llu callbacks returned; I/O pending %llu, "
-                   "active %llu ms (LBA %llu); callbacks pending %llu, active %llu ms (LBA %llu)\n",
-                   previousFinished, previousCallbacks, pendingIo, ioMs, ioLba,
-                   pendingCallbacks, callbackMs, callbackLba);
+            IOLog("%s\n", line);
         }
     }
 }
@@ -344,7 +357,7 @@ bool NativeSwitchBlock::setup()
         return false;
     }
     if (kEmmcBatch > 1)
-        printf("eMMC: using up to %u sectors per PIO transfer\n", static_cast<unsigned>(kEmmcBatch));
+        IOLog("eMMC: using up to %u sectors per PIO transfer\n", static_cast<unsigned>(kEmmcBatch));
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
     thread_t thread = THREAD_NULL;
@@ -358,7 +371,7 @@ bool NativeSwitchBlock::setup()
     if (kernel_thread_start(&NativeSwitchBlock::emmcTraceWorker, this, &thread) == KERN_SUCCESS)
         thread_deallocate(thread);
     else
-        printf("eMMC: could not start the I/O trace worker\n");
+        IOLog("eMMC: could not start the I/O trace worker\n");
 #endif
     return true;
 }
@@ -393,6 +406,23 @@ bool NativeSwitchBlock::setupSd()
 
 def enable_root_trace(source, verbose_console):
     panic_save = source / 'diagnostics/switch/SwitchPanicSave.c'
+    if verbose_console:
+        replace(panic_save, 'void switch_panic_logged(void)\n{',
+                'extern const char *switch_emmc_trace_last(void);\n\nvoid switch_panic_logged(void)\n{')
+        replace(panic_save, '        keep_stackshot(xnu, XNU_LOG_BYTES);\n        seal(2);',
+                '        keep_stackshot(xnu, XNU_LOG_BYTES);\n'
+                '        const char *trace = switch_emmc_trace_last();\n'
+                '        if (trace[0]) {\n'
+                '            puts_("\\n");\n'
+                '            puts_(trace);\n'
+                '            puts_("\\n");\n'
+                '        }\n'
+                '        seal(2);')
+        replace(panic_save, '        kdb_printf_unbuffered("\\npanic (cpu %u): %s\\n", panic_cpu, panic_line);',
+                '        kdb_printf_unbuffered("\\npanic (cpu %u): %s\\n", panic_cpu, panic_line);\n'
+                '    const char *trace = switch_emmc_trace_last();\n'
+                '    if (!screen_taken && trace[0])\n'
+                '        kdb_printf_unbuffered("%s\\n", trace);')
     with panic_save.open('a') as out:
         if verbose_console:
             out.write(r'''
@@ -405,7 +435,7 @@ void switch_emmc_boot_marker(unsigned row, const char *message);
 void switch_emmc_boot_marker(unsigned row, const char *message)
 {
     if (row != 8)
-        printf("%s\n", message);
+        kdb_printf_unbuffered("%s\n", message);
 }
 ''')
         else:
