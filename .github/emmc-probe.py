@@ -139,23 +139,26 @@ def enable_root_driver(driver, multiblock, verbose_console):
     EmmcRequest *emmcHead = nullptr, *emmcTail = nullptr;
     EmmcRequest *emmcDone = nullptr, *emmcDoneTail = nullptr;
     uint64_t emmcSubmitted = 0, emmcFinished = 0;
+    unsigned emmcSyncWaiters = 0;
 #if SWITCH_EMMC_TRACE_IO
     uint64_t emmcCallbacksReturned = 0;
+    uint64_t emmcPriorityReads = 0;
     uint64_t emmcTransferStarted = 0, emmcTransferLba = 0;
-    uint64_t emmcCallbackStarted = 0, emmcCallbackLba = 0;
+    uint64_t emmcCallbackStarted = 0;
     static void emmcTraceWorker(void *, wait_result_t);
 #endif
     bool emmcStopping = false;
     static void emmcWorker(void *, wait_result_t);
     static void emmcCompletionWorker(void *, wait_result_t);
-    IOReturn emmcTransfer(IOMemoryDescriptor *, uint64_t, uint64_t, bool, IOStorageCompletion *);
+    IOReturn emmcTransfer(IOMemoryDescriptor *, uint64_t, uint64_t, bool, uint8_t, IOStorageCompletion *);
     IOReturn emmcSync();
     bool setupSd();
 ''' + anchor)
-    anchor = "    // No attributes: the default class, as IOStorage's own default priority.\n"
-    replace(driver, anchor, '''    if (owner->emmcLock)
-        return owner->emmcTransfer(buffer, window->first + block, count, direction == kIODirectionOut, completion);
-''' + anchor)
+    anchor = '    const uint8_t klass = switchSdClassOf(static_cast<uint8_t>(priority >> 6), replay);\n'
+    replace(driver, anchor, anchor + '''    if (owner->emmcLock)
+        return owner->emmcTransfer(buffer, window->first + block, count, direction == kIODirectionOut, klass,
+                                   completion);
+''')
     anchor = '    return owner->synchronize(window);'
     text = driver.read_text()
     if text.count(anchor) != 2:
@@ -165,14 +168,14 @@ def enable_root_driver(driver, multiblock, verbose_console):
 ''' + anchor))
     anchor = 'bool NativeSwitchBlock::setup()\n{'
     replace(driver, anchor, r'''IOReturn NativeSwitchBlock::emmcTransfer(IOMemoryDescriptor *buffer, uint64_t lba, uint64_t count,
-                                         bool write, IOStorageCompletion *completion)
+                                         bool write, uint8_t klass, IOStorageCompletion *completion)
 {
     if (!emmc.window.contains(lba, count))
         return kIOReturnBadArgument;
     auto *request = static_cast<EmmcRequest *>(IOMalloc(sizeof(EmmcRequest)));
     if (!request)
         return kIOReturnNoMemory;
-    *request = {nullptr, buffer, lba, count, write, *completion, kIOReturnSuccess, 0};
+    *request = {nullptr, buffer, lba, count, switch_now_ns(), write, klass, 0, *completion, kIOReturnSuccess, 0};
     IOLockLock(emmcLock);
     if (emmcStopping) {
         IOLockUnlock(emmcLock);
@@ -198,8 +201,12 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
         IOLockLock(self->emmcLock);
         while (!self->emmcHead)
             IOLockSleep(self->emmcLock, &self->emmcHead, THREAD_UNINT);
-        auto *request = emmcDequeue(self->emmcHead, self->emmcTail);
 #if SWITCH_EMMC_TRACE_IO
+        auto *oldest = self->emmcHead;
+#endif
+        auto *request = emmcPick(self->emmcHead, self->emmcTail, kEmmcBatch > 1 && !self->emmcSyncWaiters);
+#if SWITCH_EMMC_TRACE_IO
+        self->emmcPriorityReads += request != oldest;
         self->emmcTransferStarted = switch_now_ns();
         self->emmcTransferLba = request->lba;
 #endif
@@ -260,7 +267,6 @@ void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
         auto *request = emmcDequeue(self->emmcDone, self->emmcDoneTail);
 #if SWITCH_EMMC_TRACE_IO
         self->emmcCallbackStarted = switch_now_ns();
-        self->emmcCallbackLba = request->lba;
 #endif
         IOLockUnlock(self->emmcLock);
         const IOStorageCompletion completion = request->completion;
@@ -306,7 +312,9 @@ void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
         const uint64_t pendingIo = self->emmcSubmitted - self->emmcFinished;
         const uint64_t pendingCallbacks = self->emmcFinished - self->emmcCallbacksReturned;
         const uint64_t ioLba = self->emmcTransferLba;
-        const uint64_t callbackLba = self->emmcCallbackLba;
+        const uint64_t headMs = self->emmcHead && now >= self->emmcHead->queuedNs ?
+                                (now - self->emmcHead->queuedNs) / nsPerMs : 0;
+        const uint64_t priorityReads = self->emmcPriorityReads;
         const uint64_t ioMs = self->emmcTransferStarted ? (now - self->emmcTransferStarted) / nsPerMs : 0;
         const uint64_t callbackMs = self->emmcCallbackStarted ? (now - self->emmcCallbackStarted) / nsPerMs : 0;
         const bool ioStalled = pendingIo && previousFinished == self->emmcFinished;
@@ -317,10 +325,10 @@ void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
         const unsigned slot = 1u ^ __atomic_load_n(&emmcTraceSlot, __ATOMIC_RELAXED);
         auto &line = emmcTraceSample[slot];
         snprintf(line, sizeof(line),
-                 "eMMC trace: %llu I/O done, %llu callbacks returned; I/O pending %llu, "
-                 "active %llu ms (LBA %llu); callbacks pending %llu, active %llu ms (LBA %llu)",
+                 "eMMC trace: %llu I/O done, %llu callbacks returned; %llu I/O pending, "
+                 "active %llu ms (LBA %llu), head %llu ms; %llu callbacks pending, active %llu ms; prioritized %llu",
                  previousFinished, previousCallbacks, pendingIo, ioMs, ioLba,
-                 pendingCallbacks, callbackMs, callbackLba);
+                 headMs, pendingCallbacks, callbackMs, priorityReads);
         __atomic_store_n(&emmcTraceSlot, slot, __ATOMIC_RELEASE);
         if (samples == 1 || (samples <= 72 && samples % 6 == 0) || ioStalled || callbacksStalled ||
             ioMs >= 2000 || callbackMs >= 2000) {
@@ -334,8 +342,12 @@ IOReturn NativeSwitchBlock::emmcSync()
 {
     IOLockLock(emmcLock);
     const uint64_t fence = emmcSubmitted;
+    // Anything already dequeued is within fence. Prevent newer requests from
+    // overtaking anything else in fence until every waiting sync can finish.
+    ++emmcSyncWaiters;
     while (emmcFinished < fence)
         IOLockSleep(emmcLock, &emmcFinished, THREAD_UNINT);
+    --emmcSyncWaiters;
     IOLockUnlock(emmcLock);
     // Accepted writes already wait for the card's programming state to end, with the cache disabled.
     return kIOReturnSuccess;
@@ -395,9 +407,19 @@ bool NativeSwitchBlock::setupSd()
     anchor = '    owner->publishFiles();'
     replace(driver, anchor, '    if (!owner->emmcLock)\n    ' + anchor)
     anchor = '        features->setObject(kIOStorageFeaturePriority, kOSBooleanTrue);'
-    replace(driver, anchor, '        if (!provider->emmcLock)\n    ' + anchor)
+    replace(driver, anchor, '        if (!provider->emmcLock || kEmmcBatch > 1)\n    ' + anchor)
     anchor = '    owner->promote(window, extents, count, static_cast<uint8_t>(priority >> 6), cryptex);'
-    replace(driver, anchor, '    if (!owner->emmcLock)\n    ' + anchor)
+    replace(driver, anchor, '''    if (owner->emmcLock) {
+        if (kEmmcBatch > 1) {
+            IOLockLock(owner->emmcLock);
+            for (UInt32 i = 0; i < count; ++i)
+                emmcRaiseReads(owner->emmcHead, window->first + extents[i].blockStart, extents[i].blockCount,
+                               static_cast<uint8_t>(priority >> 6));
+            IOLockUnlock(owner->emmcLock);
+        }
+        return kIOReturnSuccess;
+    }
+''' + anchor)
     anchor = '    return shared ? kIOReturnUnsupported : owner->unmap(extents, count, window->count);'
     replace(driver, anchor, anchor.replace('return shared ?', 'return (shared || owner->emmcLock) ?'))
     anchor = '    gOwner->reportState("root wait timed out");'

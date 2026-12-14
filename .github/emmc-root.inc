@@ -18,8 +18,9 @@ constexpr uint8_t kEmmcRootType[16] = {0x8c, 0x47, 0x57, 0xf2, 0x6d, 0x22, 0x7e,
 struct EmmcRequest {
     EmmcRequest *next;
     IOMemoryDescriptor *buffer;
-    uint64_t lba, count;
+    uint64_t lba, count, queuedNs;
     bool write;
+    uint8_t priority, bypasses;
     IOStorageCompletion completion;
     IOReturn status;
     uint64_t done;
@@ -42,6 +43,46 @@ EmmcRequest *emmcDequeue(EmmcRequest *&head, EmmcRequest *&tail)
     if (!head)
         tail = nullptr;
     return request;
+}
+
+// Prefer an urgent read within the run at the head. Writes separate runs and
+// always retain their FIFO position. Bound the number of times the head can wait.
+EmmcRequest *emmcPick(EmmcRequest *&head, EmmcRequest *&tail, bool allowPriority)
+{
+    constexpr unsigned maxScan = 64, maxBypasses = 4;
+    if (!allowPriority || head->write || head->priority == 0 || head->bypasses == maxBypasses)
+        return emmcDequeue(head, tail);
+
+    EmmcRequest *beforeBest = nullptr;
+    uint8_t best = head->priority;
+    unsigned scanned = 0;
+    for (auto *prev = head; prev->next && !prev->next->write && scanned < maxScan; prev = prev->next, ++scanned) {
+        if (prev->next->priority < best) {
+            beforeBest = prev;
+            best = prev->next->priority;
+            if (!best)
+                break;
+        }
+    }
+    if (!beforeBest)
+        return emmcDequeue(head, tail);
+
+    auto *picked = beforeBest->next;
+    beforeBest->next = picked->next;
+    if (tail == picked)
+        tail = beforeBest;
+    picked->next = nullptr;
+    ++head->bypasses;
+    return picked;
+}
+
+void emmcRaiseReads(EmmcRequest *head, uint64_t lba, uint64_t count, uint8_t priority)
+{
+    for (auto *request = head; request; request = request->next) {
+        if (!request->write && request->priority > priority &&
+            count && request->lba < lba + count && lba < request->lba + request->count)
+            request->priority = priority;
+    }
 }
 
 struct SwitchEmmcRoot {
