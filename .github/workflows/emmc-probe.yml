@@ -14,12 +14,42 @@ on:
         type: boolean
         description: Enable experimental multi-sector eMMC transfers
         default: false
+      cache_seed_run:
+        type: string
+        description: Optional active run ID to wait for before restoring its kernel cache
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  cache-seed:
+    if: inputs.cache_seed_run != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for the earlier run to save its kernel cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_RUN: ${{ inputs.cache_seed_run }}
+        run: |
+          [[ $SEED_RUN =~ ^[0-9]+$ && $SEED_RUN != "$GITHUB_RUN_ID" ]]
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$SEED_RUN"
+          while true; do
+            saved=$(gh api "$run/jobs" --jq '[.jobs[].steps[] |
+              select(.name == "Save the encrypted kernel cache" and .conclusion == "success")] | length')
+            if ((saved > 0)); then exit 0; fi
+            if [[ $(gh api "$run" --jq .status) == completed ]]; then
+              echo "::notice::The earlier run finished. Continue with the available cache."
+              exit 0
+            fi
+            sleep 45
+          done
   probe:
+    needs: cache-seed
+    if: ${{ !cancelled() }}
     runs-on: xcode-27
     timeout-minutes: 180
     defaults:
