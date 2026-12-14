@@ -457,21 +457,32 @@ bool NativeSwitchBlock::setupSd()
 def enable_root_trace(source, verbose_console):
     panic_save = source / 'diagnostics/switch/SwitchPanicSave.c'
     if verbose_console:
+        enable_media_read_trace(source)
         replace(panic_save, 'static void draw_log_area(const char *title, const char *text, size_t length)\n{',
                 'extern const char *switch_emmc_trace_last(void);\n\n'
+                'extern void switch_media_read_panic_line(char *, size_t);\n'
+                'static char media_read_line[COLS + 1];\n\n'
                 'static void draw_log_area(const char *title, const char *text, size_t length)\n{\n'
-                '    const unsigned log_end = switch_emmc_trace_last()[0] ? ROWS - 3 : ROWS - 1;')
+                '    const unsigned log_end = media_read_line[0] ? ROWS - 4 :\n'
+                '                             switch_emmc_trace_last()[0] ? ROWS - 3 : ROWS - 1;')
         replace(panic_save, 'if (rows + need > ROWS - 2 - LOG_ROW)',
                 'if (rows + need > log_end - 1 - LOG_ROW)')
         replace(panic_save, 'draw(LOG_ROW + 1, ROWS - 1, text + start, length - start, kGrey);',
                 'draw(LOG_ROW + 1, log_end, text + start, length - start, kGrey);')
         replace(panic_save, '    clear_rows(ROWS - 1, ROWS);',
+                '    if (media_read_line[0]) {\n'
+                '        clear_rows(ROWS - 4, ROWS - 3);\n'
+                '        drawz(ROWS - 4, ROWS - 3, media_read_line, SWITCH_WHITE);\n'
+                '    }\n'
                 '    const char *trace = switch_emmc_trace_last();\n'
                 '    if (trace[0]) {\n'
                 '        clear_rows(ROWS - 3, ROWS - 1);\n'
                 '        drawz(ROWS - 3, ROWS - 1, trace, SWITCH_WHITE);\n'
                 '    }\n'
                 '    clear_rows(ROWS - 1, ROWS);')
+        logged = '    const volatile uint8_t *xnu = (const volatile uint8_t *)gPanicBase;\n'
+        replace(panic_save, logged, '    switch_media_read_panic_line(media_read_line, sizeof(media_read_line));\n'
+                + logged)
         replace(panic_save, '        keep_stackshot(xnu, XNU_LOG_BYTES);\n        seal(2);',
                 '        keep_stackshot(xnu, XNU_LOG_BYTES);\n'
                 '        const char *trace = switch_emmc_trace_last();\n'
@@ -480,10 +491,14 @@ def enable_root_trace(source, verbose_console):
                 '            puts_(trace);\n'
                 '            puts_("\\n");\n'
                 '        }\n'
+                '        puts_(media_read_line);\n'
+                '        puts_("\\n");\n'
                 '        seal(2);')
         replace(panic_save, '        kdb_printf_unbuffered("\\npanic (cpu %u): %s\\n", panic_cpu, panic_line);',
                 '        kdb_printf_unbuffered("\\npanic (cpu %u): %s\\n", panic_cpu, panic_line);\n'
                 '    const char *trace = switch_emmc_trace_last();\n'
+                '    if (!screen_taken && media_read_line[0])\n'
+                '        kdb_printf_unbuffered("%s\\n", media_read_line);\n'
                 '    if (!screen_taken && trace[0])\n'
                 '        kdb_printf_unbuffered("%s\\n", trace);')
     with panic_save.open('a') as out:
@@ -569,6 +584,79 @@ void switch_emmc_boot_marker(unsigned row, const char *message)
         replace(launchd, '\tswitch_boot_steps_log(&steps, "before launchd");',
                 '\tswitch_emmc_boot_marker(7, "XNU PRE-LAUNCHD SETUP COMPLETE");\n'
                 '\tswitch_boot_steps_log(&steps, "before launchd");')
+
+
+def enable_media_read_trace(source):
+    vnode_ops = source / 'kernel/xnu-10063.141.1/bsd/vfs/vfs_vnops.c'
+    replace(vnode_ops, '#include <sys/systm.h>\n',
+            '#include <sys/systm.h>\n#include <kern/clock.h>\n#include <mach/mach_time.h>\n')
+    anchor = 'static int\nvn_read(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx)\n'
+    replace(vnode_ops, anchor, r'''/* Pinned eMMC boot diagnosis: snapshot mediaserverd reads without
+ * touching a vnode or taking a lock in the panic path. */
+enum { MEDIA_READ_FREE, MEDIA_READ_FILLING, MEDIA_READ_ACTIVE };
+static struct media_read_probe {
+    unsigned state;
+    uint64_t started;
+    off_t offset;
+    user_ssize_t bytes;
+    char name[64];
+} media_reads[8];
+
+static struct media_read_probe *
+media_read_begin(vnode_t vp, struct uio *uio, vfs_context_t ctx)
+{
+    proc_t p = vfs_context_proc(ctx);
+    if (!p || strcmp(proc_best_name(p), "mediaserverd"))
+        return NULL;
+    for (unsigned i = 0; i < sizeof(media_reads) / sizeof(media_reads[0]); ++i) {
+        struct media_read_probe *probe = &media_reads[i];
+        unsigned free_state = MEDIA_READ_FREE;
+        if (!__atomic_compare_exchange_n(&probe->state, &free_state, MEDIA_READ_FILLING,
+                                         false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            continue;
+        const char *name = vnode_getname(vp);
+        strlcpy(probe->name, name ? name : "(unnamed)", sizeof(probe->name));
+        if (name)
+            vnode_putname(name);
+        probe->offset = uio_offset(uio);
+        probe->bytes = uio_resid(uio);
+        probe->started = mach_absolute_time();
+        __atomic_store_n(&probe->state, MEDIA_READ_ACTIVE, __ATOMIC_RELEASE);
+        return probe;
+    }
+    return NULL;
+}
+
+/* Called after the other CPUs have halted. */
+void switch_media_read_panic_line(char *, size_t);
+void switch_media_read_panic_line(char *line, size_t size)
+{
+    const struct media_read_probe *oldest = NULL;
+    unsigned active = 0;
+    for (unsigned i = 0; i < sizeof(media_reads) / sizeof(media_reads[0]); ++i) {
+        const struct media_read_probe *probe = &media_reads[i];
+        if (__atomic_load_n(&probe->state, __ATOMIC_ACQUIRE) == MEDIA_READ_ACTIVE) {
+            ++active;
+            if (!oldest || probe->started < oldest->started)
+                oldest = probe;
+        }
+    }
+    if (!oldest) {
+        strlcpy(line, "mediaserverd: no tracked file read active", size);
+        return;
+    }
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - oldest->started, &ns);
+    snprintf(line, size, "mediaserverd: %u reads; oldest %llu ms, %s @ %lld, %lld bytes",
+             active, (unsigned long long)(ns / 1000000), oldest->name,
+             (long long)oldest->offset, (long long)oldest->bytes);
+}
+
+''' + anchor)
+    call = '\terror = vn_read_common(vp, uio, fp->fp_glob->fg_flag, ctx);'
+    replace(vnode_ops, call, '\tstruct media_read_probe *probe = media_read_begin(vp, uio, ctx);\n'
+            + call + '\n\tif (probe)\n'
+            '\t\t__atomic_store_n(&probe->state, MEDIA_READ_FREE, __ATOMIC_RELEASE);')
 
 
 if __name__ == '__main__':
