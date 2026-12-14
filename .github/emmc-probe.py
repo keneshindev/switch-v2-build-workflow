@@ -407,8 +407,21 @@ bool NativeSwitchBlock::setupSd()
 def enable_root_trace(source, verbose_console):
     panic_save = source / 'diagnostics/switch/SwitchPanicSave.c'
     if verbose_console:
-        replace(panic_save, 'void switch_panic_logged(void)\n{',
-                'extern const char *switch_emmc_trace_last(void);\n\nvoid switch_panic_logged(void)\n{')
+        replace(panic_save, 'static void draw_log_area(const char *title, const char *text, size_t length)\n{',
+                'extern const char *switch_emmc_trace_last(void);\n\n'
+                'static void draw_log_area(const char *title, const char *text, size_t length)\n{\n'
+                '    const unsigned log_end = switch_emmc_trace_last()[0] ? ROWS - 3 : ROWS - 1;')
+        replace(panic_save, 'if (rows + need > ROWS - 2 - LOG_ROW)',
+                'if (rows + need > log_end - 1 - LOG_ROW)')
+        replace(panic_save, 'draw(LOG_ROW + 1, ROWS - 1, text + start, length - start, kGrey);',
+                'draw(LOG_ROW + 1, log_end, text + start, length - start, kGrey);')
+        replace(panic_save, '    clear_rows(ROWS - 1, ROWS);',
+                '    const char *trace = switch_emmc_trace_last();\n'
+                '    if (trace[0]) {\n'
+                '        clear_rows(ROWS - 3, ROWS - 1);\n'
+                '        drawz(ROWS - 3, ROWS - 1, trace, SWITCH_WHITE);\n'
+                '    }\n'
+                '    clear_rows(ROWS - 1, ROWS);')
         replace(panic_save, '        keep_stackshot(xnu, XNU_LOG_BYTES);\n        seal(2);',
                 '        keep_stackshot(xnu, XNU_LOG_BYTES);\n'
                 '        const char *trace = switch_emmc_trace_last();\n'
