@@ -11,7 +11,8 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder, emmc_timing):
+def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder, emmc_timing,
+         emmc_dma_reads):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -53,7 +54,7 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
 
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
     if root_driver:
-        enable_root_driver(driver, multiblock, verbose_console, emmc_timing)
+        enable_root_driver(driver, multiblock, verbose_console, emmc_timing, emmc_dma_reads)
         enable_root_trace(source, verbose_console)
         if warm_reset_trace:
             enable_warm_reset_trace(source)
@@ -195,12 +196,13 @@ bool NativeSwitchBlock::setup()
     probeEmmcGpt();''')
 
 
-def enable_root_driver(driver, multiblock, verbose_console, emmc_timing):
+def enable_root_driver(driver, multiblock, verbose_console, emmc_timing, emmc_dma_reads):
     code = Path(__file__).with_name('emmc-root.inc').read_text()
     anchor = 'class NativeSwitchBlock;'
     flags = f'#define SWITCH_EMMC_MULTIBLOCK {int(multiblock)}\n'
     flags += f'#define SWITCH_EMMC_TRACE_IO {int(verbose_console)}\n'
     flags += f'#define SWITCH_EMMC_TIMING {int(emmc_timing)}\n'
+    flags += f'#define SWITCH_EMMC_DMA_READS {int(emmc_dma_reads)}\n'
     replace(driver, anchor, flags + code + '\n' + anchor)
     anchor = '    void publishFiles();\n'
     replace(driver, anchor, '''    SwitchEmmcRoot emmc;
@@ -495,8 +497,11 @@ bool NativeSwitchBlock::setup()
         emmcLock = nullptr;
         return false;
     }
+#if SWITCH_EMMC_DMA_READS
+    emmc.qualifyDmaReads(emmcBuffer);
+#endif
     if (kEmmcReadBatch > 1)
-        IOLog("eMMC: using up to %u sectors per PIO read\n", static_cast<unsigned>(kEmmcReadBatch));
+        IOLog("eMMC: using up to %u sectors per read\n", static_cast<unsigned>(kEmmcReadBatch));
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
     thread_t thread = THREAD_NULL;
@@ -800,6 +805,7 @@ if __name__ == '__main__':
     parser.add_argument('--warm-reset-trace', action='store_true')
     parser.add_argument('--flight-recorder', action='store_true')
     parser.add_argument('--emmc-timing', action='store_true')
+    parser.add_argument('--emmc-dma-reads', action='store_true')
     args = parser.parse_args()
     if (args.verbose_console or args.multiblock) and not args.root_driver:
         parser.error('--verbose-console and --multiblock require --root-driver')
@@ -809,5 +815,7 @@ if __name__ == '__main__':
         parser.error('--flight-recorder requires --root-driver')
     if args.emmc_timing and not args.flight_recorder:
         parser.error('--emmc-timing requires --flight-recorder')
+    if args.emmc_dma_reads and not (args.emmc_timing and args.multiblock):
+        parser.error('--emmc-dma-reads requires --emmc-timing and --multiblock')
     main(args.source, args.root_driver, args.verbose_console, args.multiblock,
-         args.warm_reset_trace, args.flight_recorder, args.emmc_timing)
+         args.warm_reset_trace, args.flight_recorder, args.emmc_timing, args.emmc_dma_reads)

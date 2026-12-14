@@ -26,6 +26,10 @@ on:
         type: boolean
         description: Record eMMC request, transfer, and sync latency in the flight recorder
         default: false
+      emmc_dma_reads:
+        type: boolean
+        description: Qualify and use SDMA for reads with PIO writes
+        default: false
       cache_seed_run:
         type: string
         description: Optional active run ID to wait for before restoring its kernel cache
@@ -78,6 +82,7 @@ jobs:
           MULTIBLOCK: ${{ inputs.multiblock }}
           WARM_RESET_TRACE: ${{ inputs.warm_reset_trace }}
           EMMC_TIMING: ${{ inputs.emmc_timing }}
+          EMMC_DMA_READS: ${{ inputs.emmc_dma_reads }}
         run: |
           git init source
           git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
@@ -89,6 +94,7 @@ jobs:
           if [[ $WARM_RESET_TRACE == true ]]; then args+=(--warm-reset-trace); fi
           if [[ $FLIGHT_RECORDER == true ]]; then args+=(--flight-recorder); fi
           if [[ $EMMC_TIMING == true ]]; then args+=(--emmc-timing); fi
+          if [[ $EMMC_DMA_READS == true ]]; then args+=(--emmc-dma-reads); fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
@@ -137,7 +143,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/kernel-cache.tar.gz.age
-          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}-${{ inputs.warm_reset_trace }}-${{ inputs.flight_recorder }}-${{ inputs.emmc_timing }}
+          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}-${{ inputs.warm_reset_trace }}-${{ inputs.flight_recorder }}-${{ inputs.emmc_timing }}-${{ inputs.emmc_dma_reads }}
           restore-keys: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-
       - name: Open the encrypted kernel cache
         env:

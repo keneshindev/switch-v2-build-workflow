@@ -18,7 +18,7 @@ constexpr uint32_t emmcTimingCode(uint32_t code)
 {
     return (6u << 24) | (18u << 16) | (code << 2);
 }
-// Transfer arguments: elapsed, sector count, LBA, success.
+// Transfer arguments: elapsed, sector count, LBA, result (0 failure, 1 PIO, 2 SDMA).
 constexpr uint32_t kEmmcReadTransferKdbg = emmcTimingCode(0x3c8);
 constexpr uint32_t kEmmcWriteTransferKdbg = emmcTimingCode(0x3c9);
 // Request arguments: queue wait, worker service, completion wait, callback run.
@@ -128,8 +128,16 @@ struct SwitchEmmcRoot {
     SwitchSdWindow window = {};
     uint32_t capacity = 0;
     bool failed = false;
+#if SWITCH_EMMC_DMA_READS
+    switch_dma_buffer readDma = {};
+    // A read is at most 64 KiB and never reaches a 512 KiB SDMA boundary.
+    static constexpr uint32_t dmaBoundary = 512 * 1024;
+    static constexpr uint16_t dmaBoundaryBits = 7u << 12;
+    static constexpr uint32_t dmaInterrupt = 1u << 3;
+    static_assert(kEmmcReadBatch * kEmmcSector < dmaBoundary);
+#endif
 
-    bool waitStatus(uint32_t bit, uint32_t presentBit = 0) const
+    bool waitStatus(uint32_t bit, uint32_t presentBit = 0, uint32_t unexpected = 0) const
     {
         constexpr uint32_t error = 1u << 15;
         constexpr uint32_t fastPollUs = 75;
@@ -140,7 +148,7 @@ struct SwitchEmmcRoot {
         clock_interval_to_deadline(kEmmcTimeoutUs, NSEC_PER_USEC, &deadline);
         for (;;) {
             const uint32_t status = switch_mmio_read32(host, 0x30);
-            if (status & error)
+            if (status & (error | unexpected))
                 return false;
             if (presentBit ? (switch_mmio_read32(host, 0x24) & presentBit) : (status & bit))
                 return true;
@@ -184,11 +192,17 @@ struct SwitchEmmcRoot {
         }
     }
 
-    bool transferBlocks(uint16_t index, uint32_t argument, uint16_t count, uint8_t *bytes, bool write)
+    bool transferBlocks(uint16_t index, uint32_t argument, uint16_t count, uint8_t *bytes, bool write,
+                        bool dmaRead = false)
     {
         constexpr uint32_t readReady = 1u << 5, writeReady = 1u << 4;
         constexpr uint16_t dataR1 = 0x3a;
         constexpr uint16_t multiBlock = (1u << 5) | (1u << 1);
+#if SWITCH_EMMC_DMA_READS
+        const size_t length = static_cast<size_t>(count) * kEmmcSector;
+        if (dmaRead && (write || !readDma.va || !length || length > readDma.size))
+            return false;
+#endif
         if (!switch_mmio_wait32(host, 0x24, 3, 0, kEmmcTimeoutUs))
             return false;
         if (count > 1) {
@@ -198,18 +212,59 @@ struct SwitchEmmcRoot {
             if (!command(23, count, r1))
                 return false;
         }
+#if SWITCH_EMMC_DMA_READS
+        uint8_t control = 0;
+        uint32_t statusEnable = 0;
+        if (dmaRead) {
+            constexpr uint8_t dmaSelect = 0x18;
+            constexpr uint16_t hostVersion4 = 1u << 12;
+            control = switch_mmio_read8(host, 0x28);
+            statusEnable = switch_mmio_read32(host, 0x34);
+            switch_dcache_clean_invalidate(readDma.va, length);
+            // HOST_CONTROL is one byte; do not acknowledge events or alter the adjacent POWER register.
+            switch_mmio_write8(host, 0x28, static_cast<uint8_t>(control & ~dmaSelect));
+            if (switch_mmio_read16(host, 0x3e) & hostVersion4) {
+                switch_mmio_write32(host, 0x58, static_cast<uint32_t>(readDma.pa));
+                switch_mmio_write32(host, 0x5c, 0);
+            } else {
+                switch_mmio_write32(host, 0, static_cast<uint32_t>(readDma.pa));
+            }
+            switch_mmio_write32(host, 0x34, statusEnable | dmaInterrupt);
+        }
+#endif
         switch_mmio_write32(host, 0x30, 0xffffffff);
-        switch_mmio_write16(host, 0x04, kEmmcSector);
+        uint16_t blockSize = kEmmcSector;
+        uint32_t unexpected = 0;
+#if SWITCH_EMMC_DMA_READS
+        if (dmaRead) {
+            blockSize |= dmaBoundaryBits;
+            unexpected = dmaInterrupt;
+        }
+#endif
+        switch_mmio_write16(host, 0x04, blockSize);
         switch_mmio_write16(host, 0x06, count);
         switch_mmio_write32(host, 0x08, argument);
-        switch_mmio_write16(host, 0x0c, (write ? 0 : (1u << 4)) | (count > 1 ? multiBlock : 0));
+        switch_mmio_write16(host, 0x0c, (write ? 0 : (1u << 4)) | (count > 1 ? multiBlock : 0) | (dmaRead ? 1 : 0));
         switch_mmio_write16(host, 0x0e, static_cast<uint16_t>((index << 8) | dataR1));
         const uint32_t readyBit = write ? writeReady : readReady;
         // Once a multi-block transfer starts, the FIFO may stay ready across
         // adjacent blocks without another buffer-ready interrupt edge.
         const uint32_t presentBit = count > 1 ? (write ? (1u << 10) : (1u << 11)) : 0;
-        if (!waitStatus(1) || (switch_mmio_read32(host, 0x10) & kEmmcR1Error))
+        if (!waitStatus(1, 0, unexpected) || (switch_mmio_read32(host, 0x10) & kEmmcR1Error))
             return false;
+#if SWITCH_EMMC_DMA_READS
+        if (dmaRead) {
+            if (!waitStatus(2, 0, unexpected))
+                return false;
+            switch_dcache_invalidate(readDma.va, length);
+            if (bytes != readDma.va)
+                memcpy(bytes, readDma.va, length);
+            switch_mmio_write32(host, 0x30, 3);
+            switch_mmio_write32(host, 0x34, statusEnable);
+            switch_mmio_write8(host, 0x28, control);
+            return true;
+        }
+#endif
         for (uint16_t block = 0; block < count; ++block) {
             if (!waitStatus(readyBit, presentBit))
                 return false;
@@ -275,6 +330,36 @@ struct SwitchEmmcRoot {
         return true;
     }
 
+#if SWITCH_EMMC_DMA_READS
+    void qualifyDmaReads(uint8_t *reference)
+    {
+        constexpr uint32_t sdmaSupport = 1u << 22;
+        constexpr size_t length = kEmmcReadBatch * kEmmcSector;
+        if (!(switch_mmio_read32(host, 0x40) & sdmaSupport) ||
+            !window.contains(window.first, kEmmcReadBatch) ||
+            !switch_dma_alloc(&readDma, length, 0x00000000fff80000ULL)) {
+            IOLog("eMMC SDMA unavailable before qualification; using PIO\n");
+            return;
+        }
+        if ((readDma.pa & (dmaBoundary - 1)) != 0) {
+            switch_dma_free(&readDma);
+            IOLog("eMMC SDMA buffer is not boundary aligned; using PIO\n");
+            return;
+        }
+        const auto lba = static_cast<uint32_t>(window.first);
+        if (!transferBlocks(18, lba, kEmmcReadBatch, reference, false))
+            panic("eMMC SDMA qualification: reference PIO read failed");
+        // A short DMA cannot compare equal even if the missing region is all zeros on disk.
+        for (size_t i = 0; i < length; ++i)
+            readDma.va[i] = static_cast<uint8_t>(~reference[i]);
+        if (!transferBlocks(18, lba, kEmmcReadBatch, readDma.va, false, true))
+            panic("eMMC SDMA qualification failed, host status %#x", switch_mmio_read32(host, 0x30));
+        if (memcmp(reference, readDma.va, length))
+            panic("eMMC SDMA qualification: DMA and PIO data differ");
+        IOLog("eMMC SDMA qualification passed for %zu bytes; writes use PIO\n", length);
+    }
+#endif
+
     bool transfer(uint64_t lba, uint16_t count, bool write, uint8_t *bytes)
     {
         const uint16_t limit = write ? kEmmcWriteBatch : kEmmcReadBatch;
@@ -284,10 +369,14 @@ struct SwitchEmmcRoot {
 #if SWITCH_EMMC_TIMING
         const uint64_t beganNs = switch_now_ns();
 #endif
-        failed = !transferBlocks(commandIndex, static_cast<uint32_t>(lba), count, bytes, write);
+        bool dmaRead = false;
+#if SWITCH_EMMC_DMA_READS
+        dmaRead = !write && readDma.va;
+#endif
+        failed = !transferBlocks(commandIndex, static_cast<uint32_t>(lba), count, bytes, write, dmaRead);
 #if SWITCH_EMMC_TIMING
         KDBG(write ? kEmmcWriteTransferKdbg : kEmmcReadTransferKdbg, (switch_now_ns() - beganNs) / 1000,
-             count, lba, !failed);
+             count, lba, failed ? 0 : (dmaRead ? 2 : 1));
 #endif
         return !failed;
     }
