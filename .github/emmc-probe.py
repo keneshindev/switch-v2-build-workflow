@@ -11,7 +11,7 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder):
+def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder, emmc_timing):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -53,7 +53,7 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
 
     driver = source / 'drivers/NativeSwitchBlock/NativeSwitchBlock.cpp'
     if root_driver:
-        enable_root_driver(driver, multiblock, verbose_console)
+        enable_root_driver(driver, multiblock, verbose_console, emmc_timing)
         enable_root_trace(source, verbose_console)
         if warm_reset_trace:
             enable_warm_reset_trace(source)
@@ -195,11 +195,12 @@ bool NativeSwitchBlock::setup()
     probeEmmcGpt();''')
 
 
-def enable_root_driver(driver, multiblock, verbose_console):
+def enable_root_driver(driver, multiblock, verbose_console, emmc_timing):
     code = Path(__file__).with_name('emmc-root.inc').read_text()
     anchor = 'class NativeSwitchBlock;'
     flags = f'#define SWITCH_EMMC_MULTIBLOCK {int(multiblock)}\n'
     flags += f'#define SWITCH_EMMC_TRACE_IO {int(verbose_console)}\n'
+    flags += f'#define SWITCH_EMMC_TIMING {int(emmc_timing)}\n'
     replace(driver, anchor, flags + code + '\n' + anchor)
     anchor = '    void publishFiles();\n'
     replace(driver, anchor, '''    SwitchEmmcRoot emmc;
@@ -279,6 +280,9 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
             readBlocks = allowPriority && request == oldest ?
                 emmcTakeReadRun(request, self->emmcHead, self->emmcTail) : static_cast<uint16_t>(request->count);
         }
+#if SWITCH_EMMC_TIMING
+        const uint64_t selectedNs = switch_now_ns();
+#endif
 #if SWITCH_EMMC_TRACE_IO
         self->emmcPriorityReads += request != oldest;
         self->emmcTransferStarted = switch_now_ns();
@@ -313,6 +317,9 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
             }
             request->done += blocks;
         }
+#if SWITCH_EMMC_TIMING
+        const uint64_t servicedNs = switch_now_ns();
+#endif
         if (first) {
             switch_emmc_boot_marker(2, request->status == kIOReturnSuccess ?
                                     "XNU EMMC FIRST REQUEST COMPLETE" : "XNU EMMC FIRST REQUEST FAILED");
@@ -338,6 +345,10 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
 #endif
         for (auto *completed = request; completed;) {
             auto *next = completed->next;
+#if SWITCH_EMMC_TIMING
+            completed->selectedNs = selectedNs;
+            completed->servicedNs = servicedNs;
+#endif
 #if SWITCH_EMMC_TRACE_IO
             self->emmcMergedReads += completed != request;
 #endif
@@ -367,8 +378,18 @@ void NativeSwitchBlock::emmcCompletionWorker(void *context, wait_result_t)
         const IOStorageCompletion completion = request->completion;
         if (first)
             switch_emmc_boot_marker(9, "XNU EMMC FIRST CALLBACK ENTER");
+#if SWITCH_EMMC_TIMING
+        const uint64_t callbackNs = switch_now_ns();
+#endif
         if (completion.action)
             completion.action(completion.target, completion.parameter, request->status, request->done * kSector);
+#if SWITCH_EMMC_TIMING
+        const uint64_t endNs = switch_now_ns();
+        KDBG(request->write ? kEmmcWriteRequestKdbg : kEmmcReadRequestKdbg,
+             (request->selectedNs - request->queuedNs) / 1000,
+             (request->servicedNs - request->selectedNs) / 1000,
+             (callbackNs - request->servicedNs) / 1000, (endNs - callbackNs) / 1000);
+#endif
         if (first) {
             switch_emmc_boot_marker(9, "XNU EMMC FIRST CALLBACK RETURN");
             first = false;
@@ -437,8 +458,14 @@ void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
 
 IOReturn NativeSwitchBlock::emmcSync()
 {
+#if SWITCH_EMMC_TIMING
+    const uint64_t beganNs = switch_now_ns();
+#endif
     IOLockLock(emmcLock);
     const uint64_t fence = emmcSubmitted;
+#if SWITCH_EMMC_TIMING
+    const uint64_t pending = fence - emmcFinished;
+#endif
     // Anything already dequeued is within fence. Prevent newer requests from
     // overtaking anything else in fence until every waiting sync can finish.
     ++emmcSyncWaiters;
@@ -446,6 +473,9 @@ IOReturn NativeSwitchBlock::emmcSync()
         IOLockSleep(emmcLock, &emmcFinished, THREAD_UNINT);
     --emmcSyncWaiters;
     IOLockUnlock(emmcLock);
+#if SWITCH_EMMC_TIMING
+    KDBG(kEmmcSyncKdbg, (switch_now_ns() - beganNs) / 1000, pending, 0, 0);
+#endif
     // Accepted writes already wait for the card's programming state to end, with the cache disabled.
     return kIOReturnSuccess;
 }
@@ -769,6 +799,7 @@ if __name__ == '__main__':
     parser.add_argument('--multiblock', action='store_true')
     parser.add_argument('--warm-reset-trace', action='store_true')
     parser.add_argument('--flight-recorder', action='store_true')
+    parser.add_argument('--emmc-timing', action='store_true')
     args = parser.parse_args()
     if (args.verbose_console or args.multiblock) and not args.root_driver:
         parser.error('--verbose-console and --multiblock require --root-driver')
@@ -776,5 +807,7 @@ if __name__ == '__main__':
         parser.error('--warm-reset-trace requires --verbose-console')
     if args.flight_recorder and not args.root_driver:
         parser.error('--flight-recorder requires --root-driver')
+    if args.emmc_timing and not args.flight_recorder:
+        parser.error('--emmc-timing requires --flight-recorder')
     main(args.source, args.root_driver, args.verbose_console, args.multiblock,
-         args.warm_reset_trace, args.flight_recorder)
+         args.warm_reset_trace, args.flight_recorder, args.emmc_timing)

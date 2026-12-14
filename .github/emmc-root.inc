@@ -12,6 +12,22 @@ constexpr uint32_t kEmmcReadyTransfer = 0x900;
 constexpr uint32_t kEmmcStateMask = 0x1f00;
 constexpr uint32_t kEmmcTimeoutUs = 500000;
 
+#if SWITCH_EMMC_TIMING
+// DBG_DRIVERS / 18 is in the flight recorder's boot filter. All durations are microseconds.
+constexpr uint32_t emmcTimingCode(uint32_t code)
+{
+    return (6u << 24) | (18u << 16) | (code << 2);
+}
+// Transfer arguments: elapsed, sector count, LBA, success.
+constexpr uint32_t kEmmcReadTransferKdbg = emmcTimingCode(0x3c8);
+constexpr uint32_t kEmmcWriteTransferKdbg = emmcTimingCode(0x3c9);
+// Request arguments: queue wait, worker service, completion wait, callback run.
+constexpr uint32_t kEmmcReadRequestKdbg = emmcTimingCode(0x3ca);
+constexpr uint32_t kEmmcWriteRequestKdbg = emmcTimingCode(0x3cb);
+// Sync arguments: elapsed and outstanding requests at entry.
+constexpr uint32_t kEmmcSyncKdbg = emmcTimingCode(0x3cc);
+#endif
+
 // Dedicated GPT type f257478c-226d-4b7e-a64a-3f4989de1ec5, in on-disk byte order.
 constexpr uint8_t kEmmcRootType[16] = {0x8c, 0x47, 0x57, 0xf2, 0x6d, 0x22, 0x7e, 0x4b,
                                         0xa6, 0x4a, 0x3f, 0x49, 0x89, 0xde, 0x1e, 0xc5};
@@ -25,6 +41,9 @@ struct EmmcRequest {
     IOStorageCompletion completion;
     IOReturn status;
     uint64_t done;
+#if SWITCH_EMMC_TIMING
+    uint64_t selectedNs = 0, servicedNs = 0;
+#endif
 };
 
 void emmcEnqueue(EmmcRequest *&head, EmmcRequest *&tail, EmmcRequest *request)
@@ -262,7 +281,14 @@ struct SwitchEmmcRoot {
         if (failed || !count || count > limit || !window.contains(lba, count))
             return false;
         const uint16_t commandIndex = write ? (count > 1 ? 25 : 24) : (count > 1 ? 18 : 17);
+#if SWITCH_EMMC_TIMING
+        const uint64_t beganNs = switch_now_ns();
+#endif
         failed = !transferBlocks(commandIndex, static_cast<uint32_t>(lba), count, bytes, write);
+#if SWITCH_EMMC_TIMING
+        KDBG(write ? kEmmcWriteTransferKdbg : kEmmcReadTransferKdbg, (switch_now_ns() - beganNs) / 1000,
+             count, lba, !failed);
+#endif
         return !failed;
     }
 };
