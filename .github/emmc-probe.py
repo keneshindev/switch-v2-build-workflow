@@ -143,6 +143,7 @@ def enable_root_driver(driver, multiblock, verbose_console):
 #if SWITCH_EMMC_TRACE_IO
     uint64_t emmcCallbacksReturned = 0;
     uint64_t emmcPriorityReads = 0;
+    uint64_t emmcMergedReads = 0;
     uint64_t emmcTransferStarted = 0, emmcTransferLba = 0;
     uint64_t emmcCallbackStarted = 0;
     static void emmcTraceWorker(void *, wait_result_t);
@@ -201,20 +202,38 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
         IOLockLock(self->emmcLock);
         while (!self->emmcHead)
             IOLockSleep(self->emmcLock, &self->emmcHead, THREAD_UNINT);
-#if SWITCH_EMMC_TRACE_IO
         auto *oldest = self->emmcHead;
-#endif
-        auto *request = emmcPick(self->emmcHead, self->emmcTail, kEmmcBatch > 1 && !self->emmcSyncWaiters);
+        const bool allowPriority = kEmmcReadBatch > 1 && !self->emmcSyncWaiters;
+        auto *request = emmcPick(self->emmcHead, self->emmcTail, allowPriority);
+        uint16_t readBlocks = 0;
+        if (kEmmcReadBatch > 1 && !request->write) {
+            readBlocks = allowPriority && request == oldest ?
+                emmcTakeReadRun(request, self->emmcHead, self->emmcTail) : static_cast<uint16_t>(request->count);
+        }
 #if SWITCH_EMMC_TRACE_IO
         self->emmcPriorityReads += request != oldest;
         self->emmcTransferStarted = switch_now_ns();
         self->emmcTransferLba = request->lba;
 #endif
         IOLockUnlock(self->emmcLock);
-        while (request->done < request->count) {
+        if (readBlocks) {
+            const bool ok = self->emmc.transfer(request->lba, readBlocks, false, bytes);
+            uint64_t offset = 0;
+            for (auto *read = request; read; read = read->next) {
+                const size_t length = read->count * kSector;
+                if (ok && read->buffer->writeBytes(0, bytes + offset, length) == length) {
+                    read->done = read->count;
+                    readSectors += read->done;
+                } else {
+                    read->status = kIOReturnIOError;
+                }
+                offset += length;
+            }
+        }
+        while (!readBlocks && request->done < request->count) {
             const uint64_t offset = request->done * kSector;
             const uint64_t remaining = request->count - request->done;
-            const uint16_t blocks = remaining < kEmmcBatch ? static_cast<uint16_t>(remaining) : kEmmcBatch;
+            const uint16_t blocks = remaining < kEmmcWriteBatch ? static_cast<uint16_t>(remaining) : kEmmcWriteBatch;
             const uint32_t length = blocks * kSector;
             auto *buffer = request->buffer;
             if ((request->write && buffer->readBytes(offset, bytes, length) != length) ||
@@ -236,7 +255,7 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
                   switch_mmio_read32(self->emmc.host, 0x30), switch_mmio_read32(self->emmc.host, 0x10));
         if (request->write)
             writtenSectors += request->done;
-        else
+        else if (!readBlocks)
             readSectors += request->done;
         if (mach_absolute_time() >= displayDeadline) {
             char counts[88];
@@ -248,8 +267,15 @@ void NativeSwitchBlock::emmcWorker(void *context, wait_result_t)
 #if SWITCH_EMMC_TRACE_IO
         self->emmcTransferStarted = 0;
 #endif
-        ++self->emmcFinished;
-        emmcEnqueue(self->emmcDone, self->emmcDoneTail, request);
+        for (auto *completed = request; completed;) {
+            auto *next = completed->next;
+#if SWITCH_EMMC_TRACE_IO
+            self->emmcMergedReads += completed != request;
+#endif
+            ++self->emmcFinished;
+            emmcEnqueue(self->emmcDone, self->emmcDoneTail, completed);
+            completed = next;
+        }
         IOLockWakeup(self->emmcLock, &self->emmcFinished, false);
         IOLockWakeup(self->emmcLock, &self->emmcDone, true);
         IOLockUnlock(self->emmcLock);
@@ -315,6 +341,7 @@ void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
         const uint64_t headMs = self->emmcHead && now >= self->emmcHead->queuedNs ?
                                 (now - self->emmcHead->queuedNs) / nsPerMs : 0;
         const uint64_t priorityReads = self->emmcPriorityReads;
+        const uint64_t mergedReads = self->emmcMergedReads;
         const uint64_t ioMs = self->emmcTransferStarted ? (now - self->emmcTransferStarted) / nsPerMs : 0;
         const uint64_t callbackMs = self->emmcCallbackStarted ? (now - self->emmcCallbackStarted) / nsPerMs : 0;
         const bool ioStalled = pendingIo && previousFinished == self->emmcFinished;
@@ -326,9 +353,10 @@ void NativeSwitchBlock::emmcTraceWorker(void *context, wait_result_t)
         auto &line = emmcTraceSample[slot];
         snprintf(line, sizeof(line),
                  "eMMC trace: %llu I/O done, %llu callbacks returned; %llu I/O pending, "
-                 "active %llu ms (LBA %llu), head %llu ms; %llu callbacks pending, active %llu ms; prioritized %llu",
+                 "active %llu ms (LBA %llu), head %llu ms; %llu callbacks pending, active %llu ms; "
+                 "prioritized %llu, merged %llu",
                  previousFinished, previousCallbacks, pendingIo, ioMs, ioLba,
-                 headMs, pendingCallbacks, callbackMs, priorityReads);
+                 headMs, pendingCallbacks, callbackMs, priorityReads, mergedReads);
         __atomic_store_n(&emmcTraceSlot, slot, __ATOMIC_RELEASE);
         if (samples == 1 || (samples <= 72 && samples % 6 == 0) || ioStalled || callbacksStalled ||
             ioMs >= 2000 || callbackMs >= 2000) {
@@ -362,14 +390,14 @@ bool NativeSwitchBlock::setup()
     emmcLock = IOLockAlloc();
     if (!emmcLock)
         return false;
-    emmcBuffer = static_cast<uint8_t *>(IOMalloc(kEmmcBatch * kSector));
+    emmcBuffer = static_cast<uint8_t *>(IOMalloc(kEmmcReadBatch * kSector));
     if (!emmcBuffer) {
         IOLockFree(emmcLock);
         emmcLock = nullptr;
         return false;
     }
-    if (kEmmcBatch > 1)
-        IOLog("eMMC: using up to %u sectors per PIO transfer\n", static_cast<unsigned>(kEmmcBatch));
+    if (kEmmcReadBatch > 1)
+        IOLog("eMMC: using up to %u sectors per PIO read\n", static_cast<unsigned>(kEmmcReadBatch));
     rootWindow = emmc.window;
     maxSectors = maxWriteSectors = 128;
     thread_t thread = THREAD_NULL;
@@ -407,10 +435,10 @@ bool NativeSwitchBlock::setupSd()
     anchor = '    owner->publishFiles();'
     replace(driver, anchor, '    if (!owner->emmcLock)\n    ' + anchor)
     anchor = '        features->setObject(kIOStorageFeaturePriority, kOSBooleanTrue);'
-    replace(driver, anchor, '        if (!provider->emmcLock || kEmmcBatch > 1)\n    ' + anchor)
+    replace(driver, anchor, '        if (!provider->emmcLock || kEmmcReadBatch > 1)\n    ' + anchor)
     anchor = '    owner->promote(window, extents, count, static_cast<uint8_t>(priority >> 6), cryptex);'
     replace(driver, anchor, '''    if (owner->emmcLock) {
-        if (kEmmcBatch > 1) {
+        if (kEmmcReadBatch > 1) {
             IOLockLock(owner->emmcLock);
             for (UInt32 i = 0; i < count; ++i)
                 emmcRaiseReads(owner->emmcHead, window->first + extents[i].blockStart, extents[i].blockCount,

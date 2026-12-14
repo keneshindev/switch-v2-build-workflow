@@ -4,7 +4,8 @@ namespace {
 constexpr uint64_t kEmmcPage = 0x700b0000;
 constexpr uint32_t kEmmcControllerOffset = 0x600;
 constexpr uint32_t kEmmcSector = 512;
-constexpr uint16_t kEmmcBatch = SWITCH_EMMC_MULTIBLOCK ? 32 : 1;
+constexpr uint16_t kEmmcWriteBatch = SWITCH_EMMC_MULTIBLOCK ? 32 : 1;
+constexpr uint16_t kEmmcReadBatch = SWITCH_EMMC_MULTIBLOCK ? 128 : 1;
 constexpr uint32_t kEmmcRca = 1u << 16;
 constexpr uint32_t kEmmcR1Error = 0xfdffe008u;
 constexpr uint32_t kEmmcReadyTransfer = 0x900;
@@ -40,6 +41,7 @@ EmmcRequest *emmcDequeue(EmmcRequest *&head, EmmcRequest *&tail)
 {
     auto *request = head;
     head = request->next;
+    request->next = nullptr;
     if (!head)
         tail = nullptr;
     return request;
@@ -83,6 +85,23 @@ void emmcRaiseReads(EmmcRequest *head, uint64_t lba, uint64_t count, uint8_t pri
             count && request->lba < lba + count && lba < request->lba + request->count)
             request->priority = priority;
     }
+}
+
+// Only batch the FIFO head with already queued, adjacent reads of the same
+// priority. Pending writes and sync fences remain boundaries.
+uint16_t emmcTakeReadRun(EmmcRequest *first, EmmcRequest *&head, EmmcRequest *&tail)
+{
+    uint16_t blocks = static_cast<uint16_t>(first->count);
+    auto *last = first;
+    while (head && !head->write && head->priority == first->priority &&
+           head->lba == first->lba + blocks && head->count <= static_cast<uint64_t>(kEmmcReadBatch - blocks)) {
+        auto *next = emmcDequeue(head, tail);
+        last->next = next;
+        last = next;
+        blocks += static_cast<uint16_t>(next->count);
+    }
+    last->next = nullptr;
+    return blocks;
 }
 
 struct SwitchEmmcRoot {
@@ -239,7 +258,8 @@ struct SwitchEmmcRoot {
 
     bool transfer(uint64_t lba, uint16_t count, bool write, uint8_t *bytes)
     {
-        if (failed || !count || count > kEmmcBatch || !window.contains(lba, count))
+        const uint16_t limit = write ? kEmmcWriteBatch : kEmmcReadBatch;
+        if (failed || !count || count > limit || !window.contains(lba, count))
             return false;
         const uint16_t commandIndex = write ? (count > 1 ? 25 : 24) : (count > 1 ? 18 : 17);
         failed = !transferBlocks(commandIndex, static_cast<uint32_t>(lba), count, bytes, write);
