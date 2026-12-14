@@ -11,7 +11,7 @@ def replace(path, original, replacement):
     path.write_text(contents.replace(original, replacement))
 
 
-def main(source, root_driver, verbose_console, multiblock, warm_reset_trace):
+def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -57,11 +57,33 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace):
         enable_root_trace(source, verbose_console)
         if warm_reset_trace:
             enable_warm_reset_trace(source)
+        if flight_recorder:
+            enable_boot_recordings(source)
     else:
         install_probe(driver)
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
             '            boot_script = depset([script_text]),\n'
             '            emmc_probe = depset([bl33]),')
+
+
+def enable_boot_recordings(source):
+    recorder = source / 'kernel/switch/recorder/recorder.c'
+    replace(recorder, 'void switch_recorder_start(void)\n', '''static void switch_recorder_boot_mark(void *delay, __unused void *unused)
+{
+    (void)switch_recorder_trigger(SWITCH_RECORDER_MARK, 0, (uintptr_t)delay);
+}
+
+void switch_recorder_start(void)
+''')
+    replace(recorder, '    os_atomic_store(&switch_recorder.call, call, release);\n', '''    os_atomic_store(&switch_recorder.call, call, release);
+    /* The watchdog has panicked at about 250 s. Give the recorder time to finish both writes. */
+    const uint32_t delays[] = { 95, 170 };
+    for (unsigned i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        uint64_t deadline;
+        clock_interval_to_deadline(delays[i], NSEC_PER_SEC, &deadline);
+        thread_call_func_delayed(switch_recorder_boot_mark, (void *)(uintptr_t)delays[i], deadline);
+    }
+''')
 
 
 def install_probe(driver):
@@ -701,9 +723,13 @@ if __name__ == '__main__':
     parser.add_argument('--verbose-console', action='store_true')
     parser.add_argument('--multiblock', action='store_true')
     parser.add_argument('--warm-reset-trace', action='store_true')
+    parser.add_argument('--flight-recorder', action='store_true')
     args = parser.parse_args()
     if (args.verbose_console or args.multiblock) and not args.root_driver:
         parser.error('--verbose-console and --multiblock require --root-driver')
     if args.warm_reset_trace and not args.verbose_console:
         parser.error('--warm-reset-trace requires --verbose-console')
-    main(args.source, args.root_driver, args.verbose_console, args.multiblock, args.warm_reset_trace)
+    if args.flight_recorder and not args.root_driver:
+        parser.error('--flight-recorder requires --root-driver')
+    main(args.source, args.root_driver, args.verbose_console, args.multiblock,
+         args.warm_reset_trace, args.flight_recorder)

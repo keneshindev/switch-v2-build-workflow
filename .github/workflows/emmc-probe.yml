@@ -18,6 +18,10 @@ on:
         type: boolean
         description: Mark a panic for Hekate and test the direct warm reset path
         default: false
+      flight_recorder:
+        type: boolean
+        description: Build a debug kernel that records two stackshots during startup
+        default: false
       cache_seed_run:
         type: string
         description: Optional active run ID to wait for before restoring its kernel cache
@@ -59,6 +63,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      FLIGHT_RECORDER: ${{ inputs.flight_recorder }}
     steps:
       - uses: actions/checkout@v4
       - name: Prepare the probe source
@@ -76,6 +82,7 @@ jobs:
           if [[ $VERBOSE_CONSOLE == true ]]; then args+=(--verbose-console); fi
           if [[ $MULTIBLOCK == true ]]; then args+=(--multiblock); fi
           if [[ $WARM_RESET_TRACE == true ]]; then args+=(--warm-reset-trace); fi
+          if [[ $FLIGHT_RECORDER == true ]]; then args+=(--flight-recorder); fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
@@ -124,7 +131,7 @@ jobs:
         uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/kernel-cache.tar.gz.age
-          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}-${{ inputs.warm_reset_trace }}
+          key: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}-${{ inputs.root_driver }}-${{ inputs.verbose_console }}-${{ inputs.multiblock }}-${{ inputs.warm_reset_trace }}-${{ inputs.flight_recorder }}
           restore-keys: emmc-kernel-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-
       - name: Open the encrypted kernel cache
         env:
@@ -146,8 +153,10 @@ jobs:
       - name: Compile the iPadOS 17 kernel
         working-directory: source
         run: |
+          profile=(--config=release)
+          if [[ $FLIGHT_RECORDER == true ]]; then profile=(--config=debug --//kernel:recorder); fi
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build \
-            --config=release --jobs=4 --noshow_progress --output_filter='^$' \
+            "${profile[@]}" --jobs=4 --noshow_progress --output_filter='^$' \
             --strategy=BootstrapSources=local --strategy=BootstrapPayload=local \
             --disk_cache="$RUNNER_TEMP/kernel-cache" \
             --experimental_disk_cache_gc_max_size=2G \
@@ -183,7 +192,9 @@ jobs:
       - name: Build the iPadOS 17 eMMC probe boot file
         working-directory: source
         run: |
-          flags=(--config=release --jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
+          flags=(--config=release)
+          if [[ $FLIGHT_RECORDER == true ]]; then flags=(--config=debug --//kernel:recorder); fi
+          flags+=(--jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
             --output_groups=emmc_probe //boot:package
           probe=$(find -L bazel-bin/boot -type f -name bl33.bin -print -quit)
