@@ -815,7 +815,7 @@ if __name__ == '__main__':
         parser.error('--flight-recorder requires --root-driver')
     if args.emmc_timing and not args.flight_recorder:
         parser.error('--emmc-timing requires --flight-recorder')
-    if args.emmc_dma_reads and not (args.emmc_timing and args.multiblock):
-        parser.error('--emmc-dma-reads requires --emmc-timing and --multiblock')
+    if args.emmc_dma_reads and not args.multiblock:
+        parser.error('--emmc-dma-reads requires --multiblock')
     main(args.source, args.root_driver, args.verbose_console, args.multiblock,
          args.warm_reset_trace, args.flight_recorder, args.emmc_timing, args.emmc_dma_reads)
