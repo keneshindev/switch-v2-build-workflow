@@ -16,6 +16,10 @@ on:
         description: Precompile the full GPU pipeline pack (takes significantly longer)
         type: boolean
         default: false
+      pack_only:
+        description: Build the GPU pipeline pack for the installed iPadOS 17 image
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -186,11 +190,13 @@ jobs:
           tar -xf "$archive" -C "$RUNNER_TEMP" age/age
           printf 'recipient check\n' | "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" >/dev/null
       - name: Build and sign the bootstrap first
+        if: ${{ !inputs.pack_only }}
         working-directory: source
         run: |
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build --config=release --jobs=4 \
             --noshow_progress --strategy=BootstrapSources=local --strategy=BootstrapPayload=local //bootstrap:payload
       - name: Assemble and validate the installation files
+        if: ${{ !inputs.pack_only }}
         working-directory: source
         env:
           IPADOS: ${{ inputs.ipados }}
@@ -219,6 +225,7 @@ jobs:
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" clean --expunge
           df -h "$RUNNER_TEMP"
       - name: Encrypt the finished image
+        if: ${{ !inputs.pack_only }}
         env:
           AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
         run: |
@@ -226,10 +233,39 @@ jobs:
             "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" -o "$RUNNER_TEMP/switch-v2-install-image.tar.age"
           test -s "$RUNNER_TEMP/switch-v2-install-image.tar.age"
       - name: Store the encrypted image
+        if: ${{ !inputs.pack_only }}
         uses: actions/upload-artifact@v7.0.2
         with:
           name: switch-v2-install-image-encrypted
           path: ${{ runner.temp }}/switch-v2-install-image.tar.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Build and encrypt the iPadOS 17 GPU pipeline pack
+        if: ${{ inputs.pack_only }}
+        working-directory: source
+        env:
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+          IPADOS: ${{ inputs.ipados }}
+        run: |
+          if [[ $IPADOS != 17 ]]; then
+            echo '::error::The pack-only artifact is for the installed iPadOS 17 image.'
+            exit 1
+          fi
+          bazelisk --output_user_root="$RUNNER_TEMP/bazel" build --config=release \
+            --jobs=4 --noshow_progress //gpu/seed:pack
+          pack_dir=bazel-bin/gpu/seed/21H461/pack
+          test -s "$pack_dir/pack.bin"
+          (cd "$pack_dir" && shasum -a 256 pack.bin) > "$RUNNER_TEMP/gpu-pack-SHA256SUMS"
+          COPYFILE_DISABLE=1 tar -cf - -C "$pack_dir" pack.bin -C "$RUNNER_TEMP" gpu-pack-SHA256SUMS | \
+            "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" -o "$RUNNER_TEMP/switch-v2-gpu-pack.tar.age"
+          test -s "$RUNNER_TEMP/switch-v2-gpu-pack.tar.age"
+      - name: Store the encrypted GPU pack
+        if: ${{ inputs.pack_only }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: switch-v2-gpu-pack-encrypted
+          path: ${{ runner.temp }}/switch-v2-gpu-pack.tar.age
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
