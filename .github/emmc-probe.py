@@ -57,6 +57,7 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
     if root_driver:
         enable_root_driver(driver, multiblock, verbose_console, emmc_timing, emmc_dma_reads)
         enable_root_trace(source, verbose_console)
+        enable_composited_video_test(source)
         if warm_reset_trace:
             enable_warm_reset_trace(source)
         if flight_recorder:
@@ -69,6 +70,21 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
             '            boot_script = depset([script_text]),\n'
             '            emmc_probe = depset([bl33]),')
+
+
+def enable_composited_video_test(source):
+    """Keep backboardd's existing composited fallback when requested at boot."""
+    display = source / 'drivers/NativeMobileDisplay/NativeLegacyDisplay.cpp'
+    replace(display, '''extern "C" bool native_legacy_detach_ready(void)
+{
+''', '''extern "C" bool native_legacy_detach_ready(void)
+{
+    uint32_t composited = 0;
+    if (PE_parse_boot_argn("switch-no-detached-layers", &composited, sizeof(composited)) && composited) {
+        IOLog("SwitchDisplay: detached layers disabled by boot argument\\n");
+        return false;
+    }
+''')
 
 
 def enable_development_bootstrap(source):
