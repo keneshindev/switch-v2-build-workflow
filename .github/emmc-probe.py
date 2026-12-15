@@ -58,6 +58,7 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
         enable_root_driver(driver, multiblock, verbose_console, emmc_timing, emmc_dma_reads)
         enable_root_trace(source, verbose_console)
         enable_composited_video_test(source)
+        enable_firmware_restart_test(source)
         if warm_reset_trace:
             enable_warm_reset_trace(source)
         if flight_recorder:
@@ -84,6 +85,21 @@ def enable_composited_video_test(source):
         IOLog("SwitchDisplay: detached layers disabled by boot argument\\n");
         return false;
     }
+''')
+
+
+def enable_firmware_restart_test(source):
+    """Try the Switchroot firmware reset before the existing PMIC restart."""
+    power = source / 'drivers/SwitchPower/SwitchPMIC.cpp'
+    replace(power, '''    const int err = pmicSoftReset(restart);
+''', '''    uint32_t firmwareRestart = 0;
+    if (restart && PE_parse_boot_argn("switch-firmware-restart", &firmwareRestart, sizeof(firmwareRestart)) &&
+        firmwareRestart) {
+        IOLog("SwitchPMIC: requesting PSCI restart after clean shutdown\\n");
+        psciSystemReset();
+        IOLog("SwitchPMIC: PSCI restart returned; falling back to PMIC restart\\n");
+    }
+    const int err = pmicSoftReset(restart);
 ''')
 
 
