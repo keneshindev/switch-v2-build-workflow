@@ -91,6 +91,20 @@ def enable_development_bootstrap(source):
     for entry in entries:
         del entry['debug']
     manifest.write_text(json.dumps(overlay, indent=2) + '\n')
+    assembly = source / 'bootstrap/assemble.py'
+    replace(assembly, """    packages.add_file(control, 'control', metadata(text, {'Version': version + '+switch4'}))
+    files = {}""", """    packages.add_file(control, 'control', metadata(text, {'Version': version + '+switch5'}))
+    # The migration registers apps after package installation. Running uicache
+    # again here can abort the transaction before it loads the development jobs.
+    postinstall = control['postinst'][1].decode()
+    command = 'uicache -a'
+    if postinstall.count(command) != 1:
+        raise ValueError('Unexpected uikittools post-install trigger')
+    postinstall = postinstall.replace(
+        command, 'if [ "${SWITCH_BOOTSTRAP_UPDATE:-0}" != 1 ]; then uicache -a; fi'
+    )
+    packages.add_file(control, 'postinst', postinstall.encode(), 0o755)
+    files = {}""")
 
 
 def package_recorder_with_release_userspace(source):
