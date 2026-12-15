@@ -30,6 +30,10 @@ on:
         type: boolean
         description: Qualify and use SDMA for reads with PIO writes
         default: false
+      development_bootstrap:
+        type: boolean
+        description: Include the upstream USB-only SSH bootstrap and matching overlay
+        default: false
       cache_seed_run:
         type: string
         description: Optional active run ID to wait for before restoring its kernel cache
@@ -73,6 +77,7 @@ jobs:
         shell: bash
     env:
       FLIGHT_RECORDER: ${{ inputs.flight_recorder }}
+      DEVELOPMENT_BOOTSTRAP: ${{ inputs.development_bootstrap }}
     steps:
       - uses: actions/checkout@v4
       - name: Prepare the probe source
@@ -95,6 +100,7 @@ jobs:
           if [[ $FLIGHT_RECORDER == true ]]; then args+=(--flight-recorder); fi
           if [[ $EMMC_TIMING == true ]]; then args+=(--emmc-timing); fi
           if [[ $EMMC_DMA_READS == true ]]; then args+=(--emmc-dma-reads); fi
+          if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then args+=(--development-bootstrap); fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode
@@ -207,8 +213,10 @@ jobs:
           flags=(--config=release)
           if [[ $FLIGHT_RECORDER == true ]]; then flags+=(--//kernel:recorder); fi
           flags+=(--jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
+          groups=emmc_probe
+          if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then groups=+emmc_probe; fi
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
-            --output_groups=emmc_probe //boot:package
+            --output_groups="$groups" //boot:package
           probe=$(find -L bazel-bin/boot -type f -name bl33.bin -print -quit)
           test -n "$probe"
           test -s "$probe"
@@ -227,4 +235,31 @@ jobs:
           name: ${{ inputs.root_driver && 'switch-emmc-root-encrypted' || 'switch-emmc-probe-encrypted' }}
           path: ${{ runner.temp }}/switch-emmc-probe.tar.age
           compression-level: 0
+          retention-days: 1
+      - name: Encrypt the matching development bootstrap overlay
+        if: ${{ inputs.development_bootstrap }}
+        working-directory: source
+        env:
+          AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
+        run: |
+          package=bazel-bin/boot/ios
+          base=overlay/usr/share/Switch/bootstrap
+          test -s "$package/$base/packages/switch-ssh.deb"
+          test -s "$package/$base/packages/openssh-server.deb"
+          test -s "$package/$base/manifest.json"
+          cmp "$package/switchroot/ios/bl33.bin" "$RUNNER_TEMP/bl33.bin"
+          COPYFILE_DISABLE=1 tar -C "$package" -cf - "$base" \
+            overlay/usr/libexec/switch-bootstrap \
+            overlay/System/Library/xpc/launchd.plist \
+            overlay/System/Library/xpc/launchd.plist.sig | \
+            "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" -o "$RUNNER_TEMP/switch-development-bootstrap.tar.age"
+          test -s "$RUNNER_TEMP/switch-development-bootstrap.tar.age"
+      - name: Upload the encrypted development bootstrap
+        if: ${{ inputs.development_bootstrap }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: switch-development-bootstrap-encrypted
+          path: ${{ runner.temp }}/switch-development-bootstrap.tar.age
+          compression-level: 0
+          if-no-files-found: error
           retention-days: 1

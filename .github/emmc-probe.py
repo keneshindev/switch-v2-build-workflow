@@ -1,6 +1,7 @@
 """Prepare a diagnostic-only source tree for one inherited eMMC sector read."""
 
 import argparse
+import json
 from pathlib import Path
 
 
@@ -12,7 +13,7 @@ def replace(path, original, replacement):
 
 
 def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder, emmc_timing,
-         emmc_dma_reads):
+         emmc_dma_reads, development_bootstrap):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -63,9 +64,33 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
             package_recorder_with_release_userspace(source)
     else:
         install_probe(driver)
+    if development_bootstrap:
+        enable_development_bootstrap(source)
     replace(source / 'boot/defs.bzl', '            boot_script = depset([script_text]),',
             '            boot_script = depset([script_text]),\n'
             '            emmc_probe = depset([bl33]),')
+
+
+def enable_development_bootstrap(source):
+    """Include the upstream SSH packages in a release-kernel boot package."""
+    replace(source / 'bootstrap/BUILD.bazel', '''    development = select({
+        "//bazel:release": None,
+        "//conditions:default": ":development",
+    }),''', '    development = ":development",')
+    replace(source / 'boot/BUILD.bazel', '''    }) | select({
+        ":local_debug": BOOTSTRAP_DEVELOPMENT_PACKAGES,
+        "//conditions:default": {},
+    }) | select({''', '''    }) | BOOTSTRAP_DEVELOPMENT_PACKAGES | select({''')
+    manifest = source / 'overlay/manifest.json'
+    overlay = json.loads(manifest.read_text())
+    packages = {'openssh-client', 'openssh-sftp-server', 'openssh-server', 'switch-ssh', 'top'}
+    paths = {f'/usr/share/Switch/bootstrap/packages/{name}.deb' for name in packages}
+    entries = [entry for entry in overlay['files'] if entry.get('path') in paths]
+    if len(entries) != len(paths) or not all(entry.get('debug') is True for entry in entries):
+        raise SystemExit('Unexpected development bootstrap overlay entries')
+    for entry in entries:
+        del entry['debug']
+    manifest.write_text(json.dumps(overlay, indent=2) + '\n')
 
 
 def package_recorder_with_release_userspace(source):
@@ -806,6 +831,7 @@ if __name__ == '__main__':
     parser.add_argument('--flight-recorder', action='store_true')
     parser.add_argument('--emmc-timing', action='store_true')
     parser.add_argument('--emmc-dma-reads', action='store_true')
+    parser.add_argument('--development-bootstrap', action='store_true')
     args = parser.parse_args()
     if (args.verbose_console or args.multiblock) and not args.root_driver:
         parser.error('--verbose-console and --multiblock require --root-driver')
@@ -817,5 +843,8 @@ if __name__ == '__main__':
         parser.error('--emmc-timing requires --flight-recorder')
     if args.emmc_dma_reads and not args.multiblock:
         parser.error('--emmc-dma-reads requires --multiblock')
+    if args.development_bootstrap and not args.root_driver:
+        parser.error('--development-bootstrap requires --root-driver')
     main(args.source, args.root_driver, args.verbose_console, args.multiblock,
-         args.warm_reset_trace, args.flight_recorder, args.emmc_timing, args.emmc_dma_reads)
+         args.warm_reset_trace, args.flight_recorder, args.emmc_timing, args.emmc_dma_reads,
+         args.development_bootstrap)
