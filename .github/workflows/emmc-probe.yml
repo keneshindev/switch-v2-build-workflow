@@ -34,6 +34,10 @@ on:
         type: boolean
         description: Include the upstream USB-only SSH bootstrap and matching overlay
         default: false
+      shutdown_trace:
+        type: boolean
+        description: Record shutdown driver milestones in the hardware RTC
+        default: false
       cache_seed_run:
         type: string
         description: Optional active run ID to wait for before restoring its kernel cache
@@ -77,6 +81,7 @@ jobs:
         shell: bash
     env:
       FLIGHT_RECORDER: ${{ inputs.flight_recorder }}
+      SHUTDOWN_TRACE: ${{ inputs.shutdown_trace }}
       DEVELOPMENT_BOOTSTRAP: ${{ inputs.development_bootstrap }}
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +103,7 @@ jobs:
           if [[ $MULTIBLOCK == true ]]; then args+=(--multiblock); fi
           if [[ $WARM_RESET_TRACE == true ]]; then args+=(--warm-reset-trace); fi
           if [[ $FLIGHT_RECORDER == true ]]; then args+=(--flight-recorder); fi
+          if [[ $SHUTDOWN_TRACE == true ]]; then args+=(--shutdown-trace); fi
           if [[ $EMMC_TIMING == true ]]; then args+=(--emmc-timing); fi
           if [[ $EMMC_DMA_READS == true ]]; then args+=(--emmc-dma-reads); fi
           if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then args+=(--development-bootstrap); fi
@@ -172,7 +178,8 @@ jobs:
         working-directory: source
         run: |
           profile=(--config=release)
-          if [[ $FLIGHT_RECORDER == true ]]; then profile=(--config=debug --//kernel:recorder); fi
+          if [[ $FLIGHT_RECORDER == true || $SHUTDOWN_TRACE == true ]]; then profile=(--config=debug); fi
+          if [[ $FLIGHT_RECORDER == true ]]; then profile+=(--//kernel:recorder); fi
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build \
             "${profile[@]}" --jobs=4 --noshow_progress --output_filter='^$' \
             --strategy=BootstrapSources=local --strategy=BootstrapPayload=local \

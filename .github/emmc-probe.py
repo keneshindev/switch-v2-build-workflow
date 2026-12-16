@@ -13,7 +13,7 @@ def replace(path, original, replacement):
 
 
 def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder, emmc_timing,
-         emmc_dma_reads, development_bootstrap):
+         emmc_dma_reads, development_bootstrap, shutdown_trace):
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -63,7 +63,10 @@ def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, fli
             enable_warm_reset_trace(source)
         if flight_recorder:
             enable_boot_recordings(source)
-            package_recorder_with_release_userspace(source)
+        if shutdown_trace:
+            enable_shutdown_breadcrumbs(source)
+        if flight_recorder or shutdown_trace:
+            package_debug_kernel_with_release_userspace(source)
     else:
         install_probe(driver)
     if development_bootstrap:
@@ -139,7 +142,55 @@ def enable_development_bootstrap(source):
     files = {}""")
 
 
-def package_recorder_with_release_userspace(source):
+def enable_shutdown_breadcrumbs(source):
+    """Record which shared shutdown hook was about to run in the RTC trail."""
+    devices = source / 'drivers/SwitchSuspend/SwitchSleepDevices.cpp'
+    text = devices.read_text()
+    start = text.index('extern "C" bool switch_shutdown_devices(bool restart)')
+    shutdown = text[start:]
+    hooks = {
+        'switch_shutdown_paging_off();': 0x70,
+        'const bool alreadyDark = switch_backlight_shutdown();': 0x71,
+        'dark = tegra_panel_shutdown_off() == 0;': 0x72,
+        '(void)native_legacy_display_set_scanout(false);': 0x73,
+        'switch_usb_shutdown();': 0x74,
+        'tegra_nvdec_suspend();': 0x75,
+        'switch_thermal_shutdown();': 0x76,
+        'switch_block_shutdown();': 0x77,
+    }
+    for hook, code in hooks.items():
+        indent = '        ' if code in (0x72, 0x73) else '    '
+        line = indent + hook + '\n'
+        if shutdown.count(line) != 1:
+            raise SystemExit(f'Unexpected shutdown hook: {hook}')
+        shutdown = shutdown.replace(line, f'{indent}switch_sleep_mark({code:#04x});\n' + line)
+    devices.write_text(text[:start] + shutdown)
+    trail = source / 'diagnostics/switch/SwitchPowerTrail.c'
+    replace(trail, '    if ((code & 0x70u) == SWITCH_MARK_HALT_BEGAN)\n',
+            '''    static const char *const shutdown_steps[] = {
+        "disable paging", "shut down backlight", "power off panel", "stop scanout",
+        "shut down USB", "suspend video decoder", "shut down thermal driver",
+        "shut down storage driver", "request PSCI reset",
+    };
+    if (code >= 0x70u && code < 0x70u + sizeof(shutdown_steps) / sizeof(shutdown_steps[0]))
+        return shutdown_steps[code - 0x70u];
+    if ((code & 0x70u) == SWITCH_MARK_HALT_BEGAN)
+''')
+    power = source / 'drivers/SwitchPower/SwitchPMIC.cpp'
+    replace(power, '        psciSystemReset();\n        IOLog("SwitchPMIC: PSCI restart returned;',
+            '''        if (preemption_enabled()) {
+            switch_power_trail_mark(0x78);
+            switch_power_trail_mark_flush();
+        }
+        psciSystemReset();
+        if (preemption_enabled()) {
+            switch_power_trail_mark(SWITCH_MARK_HALT_PMIC);
+            switch_power_trail_mark_flush();
+        }
+        IOLog("SwitchPMIC: PSCI restart returned;''')
+
+
+def package_debug_kernel_with_release_userspace(source):
     package = source / 'boot/defs.bzl'
     marker = '# Xcode\'s tools: macOS only, here or on a Mac remote worker with the same Xcode'
     replace(package, marker, '''# Only the kernel changes profile. Keep the userspace artifacts and trust inputs
@@ -878,6 +929,7 @@ if __name__ == '__main__':
     parser.add_argument('--emmc-timing', action='store_true')
     parser.add_argument('--emmc-dma-reads', action='store_true')
     parser.add_argument('--development-bootstrap', action='store_true')
+    parser.add_argument('--shutdown-trace', action='store_true')
     args = parser.parse_args()
     if (args.verbose_console or args.multiblock) and not args.root_driver:
         parser.error('--verbose-console and --multiblock require --root-driver')
@@ -891,6 +943,8 @@ if __name__ == '__main__':
         parser.error('--emmc-dma-reads requires --multiblock')
     if args.development_bootstrap and not args.root_driver:
         parser.error('--development-bootstrap requires --root-driver')
+    if args.shutdown_trace and not args.root_driver:
+        parser.error('--shutdown-trace requires --root-driver')
     main(args.source, args.root_driver, args.verbose_console, args.multiblock,
          args.warm_reset_trace, args.flight_recorder, args.emmc_timing, args.emmc_dma_reads,
-         args.development_bootstrap)
+         args.development_bootstrap, args.shutdown_trace)
