@@ -190,9 +190,67 @@ static void thermalMark(unsigned code)
     replace(path, '        thermal->shutdown();\n}', '        thermal->shutdown();\n    thermalMark(0x7e);\n}')
 
 
+def early_cpu_handoff(source):
+    """Restore the boot clock before host_reboot shuts down scheduler services."""
+    reboot = source / 'kernel/xnu-10063.141.1/bsd/kern/kern_shutdown.c'
+    replace(reboot, '#include <switch/shutdown.h>', '''#include <switch/shutdown.h>
+extern void switch_thermal_cpu_quiesce(void);''')
+    replace(reboot, '\thost_reboot(host_priv_self(), hostboot_option);',
+            '''	/* Only the final shutdown owner reaches here. Leave quick and panic paths alone. */
+	if (!(howto & (RB_QUICK | RB_PANIC | RB_NOSYNC))) {
+		switch_thermal_cpu_quiesce();
+	}
+	host_reboot(host_priv_self(), hostboot_option);''')
+
+    path = source / 'drivers/SwitchPower/SwitchThermal.cpp'
+    replace(path, 'void SwitchThermal::quiesceCpu()\n{', '''static void thermalMark(unsigned code);
+
+void SwitchThermal::quiesceCpu()
+{
+    thermalMark(0x01);''')
+    replace(path, '''    IOLockLock(perfLock);
+    if (__atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE) && dfllMode)
+        restoreCpu("shutting down", CpuDown::ForGood);
+    IOLockUnlock(perfLock);''', '''    thermalMark(0x02);
+    IOLockLock(perfLock);
+    if (dfllMode) {
+        // The worker rechecks perfPending under this lock. No new raise after this point,
+        // even if a thermal trip already moved the CPU off the DFLL.
+        __atomic_store_n(&perfSettled, true, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE))
+            restoreCpu("shutting down", CpuDown::ForGood);
+    }
+    IOLockUnlock(perfLock);
+    thermalMark(0x07);''')
+    replace(path, '''    __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
+    if (down == CpuDown::ForGood)
+        perfSettled = true;''', '''    const bool traceHandoff = dfllMode && down == CpuDown::ForGood;
+    if (!traceHandoff)
+        __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
+    if (down == CpuDown::ForGood)
+        __atomic_store_n(&perfSettled, true, __ATOMIC_RELEASE);
+    if (traceHandoff)
+        thermalMark(0x03);''')
+    replace(path, '''    syncGovLoop();
+    if (dfllMode) {''', '''    if (traceHandoff)
+        thermalMark(0x04);
+    syncGovLoop();
+    if (dfllMode) {
+        if (traceHandoff)
+            thermalMark(0x05);''')
+    replace(path, '''        const int err = tegra_dfll_cpu_disable_to_pllx(because, sizeof(because));''',
+            '''        const int err = tegra_dfll_cpu_disable_to_pllx(because, sizeof(because));
+        // Keep the late shutdown retry if the hardware never left the DFLL.
+        if (traceHandoff && (!err || readCpu(car).source != kSourceDfll))
+            __atomic_store_n(&perfRaised, false, __ATOMIC_RELEASE);
+        if (traceHandoff)
+            thermalMark(0x06);''')
+
+
 def enable_shutdown_breadcrumbs(source):
     """Record which shared shutdown hook was about to run in the RTC trail."""
     instrument_thermal_shutdown(source)
+    early_cpu_handoff(source)
     devices = source / 'drivers/SwitchSuspend/SwitchSleepDevices.cpp'
     text = devices.read_text()
     start = text.index('extern "C" bool switch_shutdown_devices(bool restart)')
@@ -216,7 +274,13 @@ def enable_shutdown_breadcrumbs(source):
     devices.write_text(text[:start] + shutdown)
     trail = source / 'diagnostics/switch/SwitchPowerTrail.c'
     replace(trail, '    if ((code & 0x70u) == SWITCH_MARK_HALT_BEGAN)\n',
-            '''    static const char *const shutdown_steps[] = {
+            '''    static const char *const clock_steps[] = {
+        "cancel performance worker", "take performance lock", "stop governor",
+        "drain governor loop", "leave DFLL", "publish restored rate", "CPU quiesce returned",
+    };
+    if (code && code <= sizeof(clock_steps) / sizeof(clock_steps[0]))
+        return clock_steps[code - 1];
+    static const char *const shutdown_steps[] = {
         "disable paging", "shut down backlight", "power off panel", "stop scanout",
         "shut down USB", "suspend video decoder", "shut down thermal driver",
         "shut down storage driver", "request PSCI reset",
