@@ -142,8 +142,57 @@ def enable_development_bootstrap(source):
     files = {}""")
 
 
+def instrument_thermal_shutdown(source):
+    """Bound only the final sensor drain. Leave runtime, sleep and teardown waits intact."""
+    path = source / 'drivers/SwitchPower/SwitchThermal.cpp'
+    text = path.read_text()
+    start = text.index('void SwitchThermal::shutdown()\n{')
+    end = text.index('void SwitchThermal::suspend()', start)
+    body = text[start:end]
+    if body.count('    loop->runAction(') != 2 or body.count('    drainTmpI2c();') != 1:
+        raise SystemExit('Unexpected thermal shutdown')
+    body = body.replace('    loop->runAction(', '    thermalMark(0x79);\n    loop->runAction(', 1)
+    body = body.replace('    drainTmpI2c();', '''    thermalMark(0x7a);
+    // The sensor callback can stop arriving during shutdown. Keep its lock,
+    // in-flight flag and owner alive for a late completion.
+    bool waiting = false;
+    if (i2cDrainLock) {
+        uint64_t until = 0;
+        clock_interval_to_deadline(500, kMillisecondScale, &until);
+        IOLockLock(i2cDrainLock);
+        while (i2cInFlight) {
+            if (IOLockSleepDeadline(i2cDrainLock, &i2cInFlight, until, THREAD_UNINT) != THREAD_AWAKENED)
+                break;
+        }
+        waiting = i2cInFlight;
+        IOLockUnlock(i2cDrainLock);
+    }
+    if (waiting)
+        IOLog("SwitchThermal: sensor request still pending at shutdown deadline\\n");
+    thermalMark(waiting ? 0x7f : 0x7b);''')
+    body = body.replace('    if (perfLock) {', '    thermalMark(0x7c);\n    if (perfLock) {')
+    body = body.replace('    }\n    loop->runAction(', '    }\n    thermalMark(0x7d);\n    loop->runAction(')
+    if body.count('thermalMark(') != 5:
+        raise SystemExit('Unexpected thermal checkpoints')
+    path.write_text(text[:start] + '''#if DEVELOPMENT || DEBUG
+extern "C" void switch_sleep_mark(unsigned step);
+#endif
+static void thermalMark(unsigned code)
+{
+#if DEVELOPMENT || DEBUG
+    switch_sleep_mark(code);
+#else
+    (void)code;
+#endif
+}
+
+''' + body + text[end:])
+    replace(path, '        thermal->shutdown();\n}', '        thermal->shutdown();\n    thermalMark(0x7e);\n}')
+
+
 def enable_shutdown_breadcrumbs(source):
     """Record which shared shutdown hook was about to run in the RTC trail."""
+    instrument_thermal_shutdown(source)
     devices = source / 'drivers/SwitchSuspend/SwitchSleepDevices.cpp'
     text = devices.read_text()
     start = text.index('extern "C" bool switch_shutdown_devices(bool restart)')
@@ -171,6 +220,9 @@ def enable_shutdown_breadcrumbs(source):
         "disable paging", "shut down backlight", "power off panel", "stop scanout",
         "shut down USB", "suspend video decoder", "shut down thermal driver",
         "shut down storage driver", "request PSCI reset",
+        "stop thermal events", "drain sensor request", "cancel perf call",
+        "restore CPU clock", "disable fan drive", "thermal shutdown returned",
+        "cancel perf call after sensor timeout",
     };
     if (code >= 0x70u && code < 0x70u + sizeof(shutdown_steps) / sizeof(shutdown_steps[0]))
         return shutdown_steps[code - 0x70u];
