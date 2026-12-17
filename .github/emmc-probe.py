@@ -14,6 +14,8 @@ def replace(path, original, replacement):
 
 def main(source, root_driver, verbose_console, multiblock, warm_reset_trace, flight_recorder, emmc_timing,
          emmc_dma_reads, development_bootstrap, shutdown_trace):
+    if shutdown_trace:
+        radio_trace(source)
     boot = source / 'boot/u-boot-script.txt'
     text = boot.read_text()
     start = text.index('        # The SD reference')
@@ -1032,6 +1034,76 @@ void switch_media_read_panic_line(char *line, size_t size)
     replace(vnode_ops, call, '\tstruct media_read_probe *probe = media_read_begin(vp, uio, ctx);\n'
             + call + '\n\tif (probe)\n'
             '\t\t__atomic_store_n(&probe->state, MEDIA_READ_FREE, __ATOMIC_RELEASE);')
+
+
+def radio_trace(source):
+    wlan = source / 'drivers/SwitchWLAN/SwitchWLANAwdl.cpp'
+    bt = source / 'drivers/SwitchBluetooth/SwitchBluetooth.cpp'
+    anchor = 'int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)'
+    replace(wlan, anchor, '''// Keep the first requests available after boot, even if wifip2pd gives up.
+// Store numeric metadata only. No addresses, tokens, SSIDs or packet contents.
+void radioProbe(unsigned path, int32_t type, uint32_t capacity, uint32_t length, int error,
+                uint32_t detail = 0)
+{
+    static unsigned count;
+    if (__atomic_load_n(&count, __ATOMIC_RELAXED) >= 64)
+        return;
+    IOService *service = nullptr;
+    uint32_t flags = 0, rx = 0;
+    radioLocked([&] {
+        service = gService;
+        if (service)
+            service->retain();
+        flags = (gSoft ? 1u : 0u) | (gActivationCommitted ? 2u : 0u) | (gRadioState.ready ? 4u : 0u);
+        if (gCore)
+            rx = awdl_core_stats(gCore)->af_rx;
+    });
+    if (!service)
+        return;
+    unsigned index = __atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED);
+    if (index < 64) {
+        char key[24], value[144];
+        snprintf(key, sizeof(key), "RadioProbe%02u", index);
+        snprintf(value, sizeof(value), "path=%u type=%d cap=%u len=%u err=%d flags=%u rx=%u detail=%u",
+                 path, type, capacity, length, error, flags, rx, detail);
+        service->setProperty(key, value);
+    }
+    service->release();
+}
+
+''' + anchor)
+    anchor = '    if (rq.req_len > kMaxRequest || (set && rq.req_len && !rq.req_data))\n        return EINVAL;'
+    replace(wlan, anchor, anchor.splitlines()[0] + ''' {
+        radioProbe(set ? 1 : 0, rq.req_type, rq.req_len, 0, EINVAL);
+        return EINVAL;
+    }''')
+    anchor = '    if (!e && !set)\n        rq.req_len = length;'
+    replace(wlan, anchor, anchor + '''
+    uint32_t detail = 0;
+    if (set && data && e != EFAULT && rq.req_type == A80211_IOC_AWDL_PEER_SERVICE_REQUEST &&
+        capacity >= sizeof(a80211_peer_service_request)) {
+        a80211_peer_service_request req = {};
+        memcpy(&req, data, sizeof(req));
+        bool any = false, broadcast = true;
+        for (auto byte : req.peer) {
+            any |= byte != 0;
+            broadcast &= byte == 255;
+        }
+        detail = (req.version == 1 ? 1u : 0u) | (req.delete_request ? 2u : 0u) |
+                 (req.aw_offset ? 4u : 0u) | (req.token ? 8u : 0u) |
+                 (req.expect_fragmented_response ? 16u : 0u) | (any ? 32u : 0u) |
+                 (broadcast ? 64u : 0u) | (req.data_len ? 128u : 0u);
+    }
+    radioProbe(set ? 1 : 0, rq.req_type, capacity, length, e, detail);''')
+    anchor = '        e = a80211_awdl_request(&gFacade, 0, type, val, out, len, capacity, nowTsf());\n    });'
+    replace(wlan, anchor, anchor + '\n    radioProbe(2, type, capacity, e ? 0 : *len, e);')
+    anchor = '    os_log(OS_LOG_DEFAULT,\n           "SwitchBluetooth: transport %llu ms:'
+    replace(bt, anchor, '''    setProperty("RadioScanOn", n.scanOn, 32);
+    setProperty("RadioScanOff", n.scanOff, 32);
+    setProperty("RadioLEReports", n.leAdvReports, 32);
+    setProperty("RadioLEEvents", n.leAdv, 32);
+    setProperty("RadioAdvFixed", n.advFixed, 32);
+''' + anchor)
 
 
 if __name__ == '__main__':
