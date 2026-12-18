@@ -1039,6 +1039,40 @@ void switch_media_read_panic_line(char *line, size_t size)
 def radio_trace(source):
     wlan = source / 'drivers/SwitchWLAN/SwitchWLANAwdl.cpp'
     bt = source / 'drivers/SwitchBluetooth/SwitchBluetooth.cpp'
+    awdl = wlan.parent / 'awdl'
+    anchor = '''            return switch_awdl_service_request(f, data, in, now);
+#else
+            return EOPNOTSUPP;'''
+    replace(awdl/'awdl_apple80211.c', anchor, '''            return switch_awdl_service_request(f, data, in, now);
+#else
+            // 21H461 has no service table. Clearing an empty table is idempotent.
+            // Accept only the exact v1 wildcard deletion seen at daemon startup.
+            if (data && in == sizeof(struct a80211_peer_service_request)) {
+                static const struct a80211_peer_service_request clear_all = {.version = 1, .delete_request = 1};
+                if (!memcmp(data, &clear_all, sizeof clear_all))
+                    return 0;
+            }
+            return EOPNOTSUPP;''')
+    anchor = '''#else
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) ==
+          EOPNOTSUPP);
+#endif'''
+    replace(awdl/'test/test_awdl.c', anchor, '''#else
+    for (unsigned i = 0; i < 2; i++)
+        CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) == 0);
+    CHECK(!f.enabled && !awdl_core_running(f.core));
+    for (unsigned i = 0; i < 20; i++) {
+        data[i] ^= 1;
+        CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) ==
+              EOPNOTSUPP);
+        data[i] ^= 1;
+    }
+    len = 19;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) ==
+          EOPNOTSUPP);
+#endif''')
+    replace(bt, '#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO\n#define SWITCH_BT_STATS 1',
+            '#if DEVELOPMENT || DEBUG\n#define SWITCH_BT_STATS 1')
     anchor = 'int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)'
     replace(wlan, anchor, '''// Keep the first requests available after boot, even if wifip2pd gives up.
 // Store numeric metadata only. No addresses, tokens, SSIDs or packet contents.
@@ -1097,6 +1131,17 @@ void radioProbe(unsigned path, int32_t type, uint32_t capacity, uint32_t length,
     radioProbe(set ? 1 : 0, rq.req_type, capacity, length, e, detail);''')
     anchor = '        e = a80211_awdl_request(&gFacade, 0, type, val, out, len, capacity, nowTsf());\n    });'
     replace(wlan, anchor, anchor + '\n    radioProbe(2, type, capacity, e ? 0 : *len, e);')
+    replace(wlan, '        return changeAddress(ifp, mac);',
+            '''        const int status = changeAddress(ifp, mac);
+        radioProbe(3, 1, 0, 0, status);
+        return status;''')
+    replace(wlan, '''        if (mtu <= 0 || mtu > (gSoft ? 1500 : SWITCH_AWDL_MTU))
+            return EINVAL;
+        return ifnet_set_mtu(ifp, static_cast<uint32_t>(mtu));''',
+            '''        const int status = mtu <= 0 || mtu > (gSoft ? 1500 : SWITCH_AWDL_MTU)
+                               ? EINVAL : ifnet_set_mtu(ifp, static_cast<uint32_t>(mtu));
+        radioProbe(3, 2, static_cast<uint32_t>(mtu), 0, status);
+        return status;''')
     anchor = '    os_log(OS_LOG_DEFAULT,\n           "SwitchBluetooth: transport %llu ms:'
     replace(bt, anchor, '''    setProperty("RadioScanOn", n.scanOn, 32);
     setProperty("RadioScanOff", n.scanOff, 32);
