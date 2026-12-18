@@ -107,6 +107,10 @@ jobs:
           if [[ $EMMC_TIMING == true ]]; then args+=(--emmc-timing); fi
           if [[ $EMMC_DMA_READS == true ]]; then args+=(--emmc-dma-reads); fi
           if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then args+=(--development-bootstrap); fi
+          if [[ $SHUTDOWN_TRACE == true ]]; then
+            git -C source apply --check "$GITHUB_WORKSPACE/.github/mariko-out4.patch"
+            git -C source apply "$GITHUB_WORKSPACE/.github/mariko-out4.patch"
+          fi
           python3 .github/emmc-probe.py source "${args[@]}"
           git -C source diff --check
       - name: Select the available Xcode

@@ -1079,6 +1079,67 @@ def radio_trace(source):
 #include "SwitchBluetoothLinks.h"''')
     anchor = '#define SWITCH_BT_STATS 0\n#endif'
     replace(bt, anchor, anchor + '\n#pragma pop_macro("SWITCH_STATS_IO")')
+    # Distinguish missing reports from disabled events or rejected commands.
+    # Each status is 0 before first completion, then 0x100 | HCI status.
+    anchor = '        uint32_t actions;'
+    replace(bt, anchor, '''        uint32_t extReports, directedReports, metaMask, advMask;
+        uint32_t scanInterval, scanWindow, scanPolicy, scanType, duplicates;
+        uint32_t scanOffload, scanApcf, scanFilters, advOn, advOff;
+        uint32_t maskStatus, leMaskStatus, scanStatus, paramsStatus, advStatus;
+        uint32_t scanFailures, lastFailure, extScanOn;
+''' + anchor)
+    anchor = '                ++st.leOther;'
+    replace(bt, anchor, '''                if (sub == 0x0d && at(2) >= 2)
+                    st.extReports += at(4);
+                if (sub == 0x0b && at(2) >= 2)
+                    st.directedReports += at(4);
+''' + anchor)
+    anchor = '            countCompletion(opcode, static_cast<uint8_t>(was));'
+    replace(bt, anchor, anchor + '''
+            const uint32_t radioStatus = 0x100u | static_cast<uint8_t>(was);
+            if (opcode == OP_SET_EVENT_MASK) st.maskStatus = radioStatus;
+            if (opcode == 0x2001) st.leMaskStatus = radioStatus;
+            if (opcode == 0x200a || opcode == 0x2039) st.advStatus = radioStatus;
+            if (opcode == 0x200b || opcode == 0x2041) st.paramsStatus = radioStatus;
+            if (opcode == OP_LE_SET_SCAN_ENABLE || opcode == 0x2042) st.scanStatus = radioStatus;
+            if (was && (opcode == 0x200b || opcode == 0x200c || opcode == 0x2041 || opcode == 0x2042)) {
+                ++st.scanFailures;
+                st.lastFailure = (static_cast<uint32_t>(opcode) << 8) | static_cast<uint8_t>(was);
+            }''')
+    anchor = '    if (opcode == OP_LE_SET_SCAN_ENABLE && length) {'
+    replace(bt, anchor, '''#if SWITCH_BT_STATS
+    if (opcode == OP_SET_EVENT_MASK && length == 8)
+        st.metaMask = 0x100u | params[7]; // LE Meta event is bit 5 of byte 7.
+    if (opcode == 0x2001 && length == 8)
+        st.advMask = 0x10000u | le16(params); // legacy bit 1, extended bit 12
+    if ((opcode == OP_LE_SET_SCAN_ENABLE || opcode == 0x2042) && length >= 2 && params[0]) {
+        if (opcode == 0x2042) ++st.extScanOn;
+        st.scanOffload = fwOffload ? 1u : 0u;
+        st.scanApcf = leFilter.apcf ? 1u : 0u;
+        st.scanFilters = leFilter.programmedCount;
+        st.duplicates = params[1];
+    }
+    if ((opcode == 0x200a || opcode == 0x2039) && length) {
+        if (params[0]) ++st.advOn;
+        else ++st.advOff;
+    }
+#endif
+''' + anchor)
+    anchor = '        memcpy(appliedLeScan, params, length);'
+    replace(bt, anchor, '''#if SWITCH_BT_STATS
+        if (length == 7) {
+            st.scanType = params[0];
+            st.scanInterval = le16(params + 1);
+            st.scanWindow = le16(params + 3);
+            st.scanPolicy = params[6];
+        }
+#endif
+''' + anchor)
+    fields = ('le leOther vendor extReports directedReports metaMask advMask scanInterval scanWindow '
+              'scanPolicy scanType duplicates scanOffload scanApcf scanFilters advOn advOff maskStatus '
+              'leMaskStatus scanStatus paramsStatus advStatus scanFailures lastFailure extScanOn').split()
+    # Publish at the existing periodic log point, outside the hardware lock.
+    publish = '\n'.join(f'    setProperty("Radio{k[0].upper()}{k[1:]}", n.{k}, 32);' for k in fields)
     anchor = 'int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)'
     replace(wlan, anchor, '''// Keep the first requests available after boot, even if wifip2pd gives up.
 // Store numeric metadata only. No addresses, tokens, SSIDs or packet contents.
@@ -1149,7 +1210,7 @@ void radioProbe(unsigned path, int32_t type, uint32_t capacity, uint32_t length,
         radioProbe(3, 2, static_cast<uint32_t>(mtu), 0, status);
         return status;''')
     anchor = '    os_log(OS_LOG_DEFAULT,\n           "SwitchBluetooth: transport %llu ms:'
-    replace(bt, anchor, '''    setProperty("RadioScanOn", n.scanOn, 32);
+    replace(bt, anchor, publish + '\n' + '''    setProperty("RadioScanOn", n.scanOn, 32);
     setProperty("RadioScanOff", n.scanOff, 32);
     setProperty("RadioLEReports", n.leAdvReports, 32);
     setProperty("RadioLEEvents", n.leAdv, 32);
