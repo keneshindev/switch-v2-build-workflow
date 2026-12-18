@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-2.0
+# Mariko PLLP_OUT4 fix from brunostjohn/ios-on-switch-lmao ba7e0fb06767c24f1c5a6ea8a648b6cad55d60b3
+diff --git a/drivers/TegraDFLL/dfll.c b/drivers/TegraDFLL/dfll.c
+--- a/drivers/TegraDFLL/dfll.c
++++ b/drivers/TegraDFLL/dfll.c
+@@ -140,7 +141,7 @@ static int probe_locked(void)
+ 	st.dfll = clk_get(NULL, "dfllCPU_out");
+ 	st.cclk_g = clk_get(NULL, "cclk_g");
+ 	st.pllx = clk_get(NULL, "pll_x");
+-	st.pllp = clk_get(NULL, "pll_p");
++	st.pllp = clk_get(NULL, "pll_p_out4");
+ 	if (!st.td || IS_ERR(st.dfll) || IS_ERR(st.cclk_g) || IS_ERR(st.pllx) || IS_ERR(st.pllp)) {
+ 		return fail(st.prepare_why, sizeof(st.prepare_why), -ENODEV,
+ 			    "the DFLL probe left no clock");
+diff --git a/drivers/TegraDFLL/platform.c b/drivers/TegraDFLL/platform.c
+--- a/drivers/TegraDFLL/platform.c
++++ b/drivers/TegraDFLL/platform.c
+@@ -64,8 +64,14 @@
+ #define CCLK_BURST_POLICY 0x020
+ #define SUPER_CCLK_DIVIDER 0x024
+ #define OSC_CTRL 0x050
++#define PLLP_OUTB 0x0a8
+ #define PLLX_BASE 0x0e0
+ #define CLK_SOURCE_I2C5 0x128
++#define CLK_OUT_ENB_Y 0x298
++#define CLK_ENB_Y_SET 0x29c
++#define CLK_ENB_Y_CLR 0x2a0
++#define RST_DEVICES_Y 0x2a4
++#define RST_DEV_Y_CLR 0x2ac
+ #define RST_DFLL_DVCO 0x2f4
+ #define RST_DEVICES_W 0x35c
+ #define CLK_OUT_ENB_W 0x364
+@@ -76,7 +82,9 @@
+ #define CLK_SOURCE_DFLL_REF 0x62c
+ #define CLK_SOURCE_DFLL_SOC 0x630
+ #define H_I2C5 BIT(15)
++#define Y_PLLP_OUT_CPU BIT(31)
+ #define W_DVFS BIT(27)
++#define PLLP_OUT4_RUNNING (3u << 16)
+ #define DVCO_RESET BIT(0)
+ #define PLL_ENABLE BIT(30)
+ #define PLL_BYPASS BIT(31)
+@@ -90,6 +98,7 @@
+ #define PLLP_RATE \
+ 	408000000UL /* hekate pll_p, the fixed 408 MHz everything on the APB hangs off (SwitchClocks.h) */
+ #define CCLK_SRC_PLLP 4u
++#define CCLK_SRC_PLLP_OUT4 5u
+ #define CCLK_SRC_PLLX 8u
+ #define SUPER_STATE_RUN_BIT \
+ 	BIT(29) /* L4T clk-super.c:27-39: state field 31:28 is one-hot, RUN = bit 1 */
+@@ -386,14 +408,76 @@ void tdfll_platform_describe_chip(char *buf, size_t len)
+ 		 s->cpu_iddq_value);
+ }
+ 
+-static unsigned long pllp_recalc(struct clk_hw *hw, unsigned long parent_rate)
++static u32 kept_pllp_outb;
++static bool pllp_out4_opened_gate;
++
++static bool pllp_out4_running(void)
++{
++	return ((switch_mmio_read32(car, PLLP_OUTB) & PLLP_OUT4_RUNNING) == PLLP_OUT4_RUNNING &&
++		(switch_mmio_read32(car, CLK_OUT_ENB_Y) & Y_PLLP_OUT_CPU) &&
++		!(switch_mmio_read32(car, RST_DEVICES_Y) & Y_PLLP_OUT_CPU)) != 0;
++}
++
++/* T210B01 routes CCLK source 5 (pll_p_out4) through PLLP_OUTB OUT4 and CLK_OUT_ENB_Y[31] (TRM 5.2.24, 5.2.47),
++ * which resets disabled; switching CCLK to source 4 or with this gate shut stops the cluster immediately. */
++static int pllp_out4_enable(struct clk_hw *hw)
++{
++	u32 outb = switch_mmio_read32(car, PLLP_OUTB);
++
++	if ((outb & PLLP_OUT4_RUNNING) != PLLP_OUT4_RUNNING) {
++		u32 want = (kept_pllp_outb & PLLP_OUT4_RUNNING) == PLLP_OUT4_RUNNING
++				   ? ((outb & 0xffffu) | (kept_pllp_outb & 0xffff0000u))
++				   : ((outb & 0xffffu) | PLLP_OUT4_RUNNING);
++		switch_mmio_write32(car, PLLP_OUTB, want);
++		(void)switch_mmio_read32(car, PLLP_OUTB);
++		udelay(2);
++		if ((switch_mmio_read32(car, PLLP_OUTB) & PLLP_OUT4_RUNNING) != PLLP_OUT4_RUNNING)
++			return -EIO;
++	}
++	pllp_out4_opened_gate = !(switch_mmio_read32(car, CLK_OUT_ENB_Y) & Y_PLLP_OUT_CPU);
++	switch_mmio_write32(car, CLK_ENB_Y_SET, Y_PLLP_OUT_CPU);
++	(void)switch_mmio_read32(car, CLK_OUT_ENB_Y);
++	udelay(2);
++	if (switch_mmio_read32(car, RST_DEVICES_Y) & Y_PLLP_OUT_CPU) {
++		udelay(5);
++		switch_mmio_write32(car, RST_DEV_Y_CLR, Y_PLLP_OUT_CPU);
++		(void)switch_mmio_read32(car, RST_DEVICES_Y);
++		udelay(2);
++	}
++	if (!pllp_out4_running()) {
++		if (pllp_out4_opened_gate) {
++			switch_mmio_write32(car, CLK_ENB_Y_CLR, Y_PLLP_OUT_CPU);
++			(void)switch_mmio_read32(car, CLK_OUT_ENB_Y);
++			pllp_out4_opened_gate = false;
++		}
++		return -EIO;
++	}
++	return 0;
++}
++
++static void pllp_out4_disable(struct clk_hw *hw)
++{
++	if (pllp_out4_opened_gate) {
++		switch_mmio_write32(car, CLK_ENB_Y_CLR, Y_PLLP_OUT_CPU);
++		(void)switch_mmio_read32(car, CLK_OUT_ENB_Y);
++		pllp_out4_opened_gate = false;
++	}
++}
++
++static unsigned long pllp_out4_recalc(struct clk_hw *hw, unsigned long parent_rate)
+ {
+-	return PLLP_RATE;
++	u32 ratio = (switch_mmio_read32(car, PLLP_OUTB) >> 24) & 0xffu;
++
++	return (unsigned long)((u64)PLLP_RATE * 2 / (ratio + 2));
+ }
+ 
+-static const struct clk_ops pllp_ops = {.recalc_rate = pllp_recalc};
+-static const struct clk_init_data pllp_init = {.name = "pll_p", .ops = &pllp_ops};
+-static struct clk_hw pllp_hw = {.init = &pllp_init};
++static const struct clk_ops pllp_out4_ops = {
++	.enable = pllp_out4_enable,
++	.disable = pllp_out4_disable,
++	.recalc_rate = pllp_out4_recalc,
++};
++static const struct clk_init_data pllp_out4_init = {.name = "pll_p_out4", .ops = &pllp_out4_ops};
++static struct clk_hw pllp_out4_hw = {.init = &pllp_out4_init};
+ 
+ /* PLLX as the caller leaves it: m/n/p from PLLX_BASE over pll_ref (SwitchClocks.h refKHz/qlinDivider/pllKHz) */
+ static unsigned long pllx_recalc(struct clk_hw *hw, unsigned long parent_rate)
+@@ -579,16 +663,27 @@ static u8 cclk_g_get_parent(struct clk_hw *hw)
+ 
+ static int cclk_g_set_parent(struct clk_hw *hw, u8 index)
+ {
+-	u32 val = switch_mmio_read32(car, CCLKG_BURST_POLICY);
+-	u32 state = val & (0xfu << 28);
++	u32 old = switch_mmio_read32(car, CCLKG_BURST_POLICY);
++	u32 state = old & (0xfu << 28);
+ 	unsigned int shift = state == SUPER_STATE_IDLE_BIT ? 0 : 4;
++	u32 val = 0;
+ 
+ 	BUG_ON(state != SUPER_STATE_RUN_BIT && state != SUPER_STATE_IDLE_BIT);
+-	val &= ~(0xfu << shift);
+-	val |= (u32)(index & 0xf) << shift;
++	if (index == CCLK_SRC_PLLP)
++		return -EINVAL;
++	if (index == CCLK_SRC_PLLP_OUT4 && !pllp_out4_running())
++		return -EIO;
++	val = (old & ~(0xfu << shift)) | ((u32)(index & 0xf) << shift);
+ 	switch_mmio_write32(car, CCLKG_BURST_POLICY, val);
+ 	(void)switch_mmio_read32(car, CCLKG_BURST_POLICY);
+ 	udelay(2);
++	if (switch_mmio_read32(car, CCLKG_BURST_POLICY) != val ||
++	    switch_mmio_read32(car, CCLK_BURST_POLICY) != val) {
++		switch_mmio_write32(car, CCLKG_BURST_POLICY, old);
++		(void)switch_mmio_read32(car, CCLKG_BURST_POLICY);
++		udelay(2);
++		return -EIO;
++	}
+ 	return 0;
+ }
+ 
+@@ -670,7 +765,7 @@ static int map_blocks(char *why, size_t len)
+ /* L4T's clock init table, once: the clock tree registered, dfll_soc/dfll_ref and cclk_g held for good. */
+ static int register_clocks(char *why, size_t len)
+ {
+-	struct clk_hw *hws[] = {&pllp_hw,         &pllx_hw, &dfll_soc_clk.hw,
++	struct clk_hw *hws[] = {&pllp_out4_hw,    &pllx_hw, &dfll_soc_clk.hw,
+ 				&dfll_ref_clk.hw, &i2c5_hw, &cclk_g_hw};
+ 	static bool held;
+ 	unsigned int i = 0;
+@@ -750,6 +845,8 @@ static int platform_init(char *why, size_t len)
+ 			    "CCLKG_BURST_POLICY %#x is in neither RUN nor IDLE state",
+ 			    switch_mmio_read32(car, CCLKG_BURST_POLICY));
+ 	}
++	if (!kept_pllp_outb)
++		kept_pllp_outb = switch_mmio_read32(car, PLLP_OUTB);
+ 	return register_clocks(why, len);
+ }
+ 
