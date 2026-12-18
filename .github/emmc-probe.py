@@ -1040,6 +1040,16 @@ def radio_trace(source):
     wlan = source / 'drivers/SwitchWLAN/SwitchWLANAwdl.cpp'
     bt = source / 'drivers/SwitchBluetooth/SwitchBluetooth.cpp'
     awdl = wlan.parent / 'awdl'
+    # Radio 4: 21H461 falls back to IOCTL for queries, but event monitoring
+    # requires the awdl0 user client. Scope the existing grant to this service.
+    role = '''#elif defined(SWITCH_IPSW_KIND_21H461)
+#define SWITCH_A80211_AWDL_ROLE "AWDL"'''
+    replace(awdl/'awdl_apple80211.h', role, role + '''
+#define SWITCH_A80211_AWDL_CLIENT_PROCESS "wifip2pd,wifid"''')
+    monitor = '''void onMonitorStart(void *, SwitchIO80211UserClient *client)
+{'''
+    replace(wlan, monitor, monitor + '''
+    radioProbe(4, 1, 0, 0, 0);''')
     anchor = '''            return switch_awdl_service_request(f, data, in, now);
 #else
             return EOPNOTSUPP;'''
