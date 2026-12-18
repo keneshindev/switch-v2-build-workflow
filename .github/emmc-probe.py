@@ -1071,8 +1071,14 @@ def radio_trace(source):
     CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) ==
           EOPNOTSUPP);
 #endif''')
-    replace(bt, '#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO\n#define SWITCH_BT_STATS 1',
-            '#if DEVELOPMENT || DEBUG\n#define SWITCH_BT_STATS 1')
+    # Keep the link table, initializer and counter updates under the same flag
+    # as the debug-only stats consumer. Limit this override to Bluetooth.
+    replace(bt, '#include "SwitchBluetoothLinks.h"', '''#pragma push_macro("SWITCH_STATS_IO")
+#undef SWITCH_STATS_IO
+#define SWITCH_STATS_IO 1
+#include "SwitchBluetoothLinks.h"''')
+    anchor = '#define SWITCH_BT_STATS 0\n#endif'
+    replace(bt, anchor, anchor + '\n#pragma pop_macro("SWITCH_STATS_IO")')
     anchor = 'int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)'
     replace(wlan, anchor, '''// Keep the first requests available after boot, even if wifip2pd gives up.
 // Store numeric metadata only. No addresses, tokens, SSIDs or packet contents.
