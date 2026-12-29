@@ -276,6 +276,7 @@ jobs:
           CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
         run: |
           if [[ -z $CACHE_IDENTITY ]]; then exit 0; fi
+          python3 .github/recovery/prune-cache.py
           size_kib=$(du -sk "$RUNNER_TEMP/kernel-cache" | awk '{print $1}')
           if ((size_kib == 0 || size_kib > 2621440)); then exit 0; fi
           umask 077
