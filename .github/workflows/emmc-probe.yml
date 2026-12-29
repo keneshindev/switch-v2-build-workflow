@@ -2,6 +2,10 @@ name: Build Switch eMMC boot file
 on:
   workflow_dispatch:
     inputs:
+      recovery_usb:
+        type: boolean
+        description: Build the Radio 3 panic USB and watchdog recovery experiment
+        default: false
       root_driver:
         type: boolean
         description: Build the experimental eMMC APFS root driver
@@ -93,6 +97,7 @@ jobs:
           WARM_RESET_TRACE: ${{ inputs.warm_reset_trace }}
           EMMC_TIMING: ${{ inputs.emmc_timing }}
           EMMC_DMA_READS: ${{ inputs.emmc_dma_reads }}
+          RECOVERY_USB: ${{ inputs.recovery_usb }}
         run: |
           git init source
           git -C source fetch --depth 1 https://github.com/pookjw/ios-on-switch-lmao.git bbade14f63ce993e1895d0ab506167e181649a27
@@ -112,6 +117,10 @@ jobs:
             git -C source apply "$GITHUB_WORKSPACE/.github/mariko-out4.patch"
           fi
           python3 .github/emmc-probe.py source "${args[@]}"
+          if [[ $RECOVERY_USB == true ]]; then
+            [[ $ROOT_DRIVER == true && $SHUTDOWN_TRACE == true && $WARM_RESET_TRACE != true ]]
+            python3 .github/recovery/prepare.py source
+          fi
           git -C source diff --check
       - name: Select the available Xcode
         id: xcode
