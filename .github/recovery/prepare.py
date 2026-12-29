@@ -15,6 +15,28 @@ def replace(relative, before, after):
 
 
 usb = 'drivers/SwitchUSB/'
+for declaration in (
+    'startSetHalt(uint32_t dci, bool halt, DciSettle &state)',
+    'startDropQueued(uint32_t dci, DciSettle &state)',
+    'advanceSettle(DciSettle &state, bool allowFastPoll)',
+):
+    replace(usb + 'XudcHardware.h', declaration + ';',
+            declaration[:-1] + ', bool reportTimeout = true);')
+    replace(usb + 'XudcHardware.cpp', 'Hardware::' + declaration,
+            'Hardware::' + declaration[:-1] + ', bool reportTimeout)')
+replace(usb + 'XudcHardware.cpp',
+        '                IOLog("SwitchUSB: DCI bits %#x: %s reads %#x, not %#x, %u ms after the change\\n", state.wait.mask,',
+        '                if (reportTimeout)\n                    IOLog("SwitchUSB: DCI bits %#x: %s reads %#x, not %#x, %u ms after the change\\n", state.wait.mask,')
+for start, end in (('startSetHalt', 'halted'), ('startDropQueued', 'push')):
+    path = root / usb / 'XudcHardware.cpp'
+    text = path.read_text()
+    begin = text.index('Hardware::' + start + '(')
+    finish = text.index('Hardware::' + end + '(', begin)
+    section = text[begin:finish]
+    if section.count('return advanceSettle(state, true);') != 1:
+        raise SystemExit(f'Unexpected panic settle wrapper {start}')
+    path.write_text(text[:begin] + section.replace('return advanceSettle(state, true);',
+        'return advanceSettle(state, true, reportTimeout);') + text[finish:])
 shutil.copyfile(assets / 'SwitchXUDCPanic.cpp', root / usb / 'SwitchXUDCPanic.cpp')
 replace(usb + 'BUILD.bazel', '        "SwitchXUDCEvents.cpp",',
         '        "SwitchXUDCEvents.cpp",\n        "SwitchXUDCPanic.cpp",')

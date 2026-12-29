@@ -97,7 +97,8 @@ extern "C" void switch_panic_usb_poll(const void *record, uint32_t bytes, uint32
 void SwitchXUDC::panicPoll(const void *record, uint32_t bytes, uint32_t seconds)
 {
     if (!record || !bytes || bytes > 0x200000u || !seconds || seconds > 15u ||
-        !onBus || speed == kSpeedNone || draining || stage != Stage::Idle ||
+        !onBus || asleep || suspended || hostOwnsPort || stopping || speed == kSpeedNone ||
+        __atomic_load_n(&hw.systemError.seen, __ATOMIC_ACQUIRE) || draining || stage != Stage::Idle ||
         ep0Count || dciSettles[0].active() || !ep0Buffer.va || !hw.ringReady(0))
         return;
     const uint64_t deadline = counter() + frequency() * seconds;
@@ -109,7 +110,7 @@ void SwitchXUDC::panicPoll(const void *record, uint32_t bytes, uint32_t seconds)
     const auto settle = [&](SettleStatus status, DciSettle &state) {
         const uint64_t limit = counter() + frequency() / 50u;
         while (status == SettleStatus::Pending && counter() < limit && counter() < deadline)
-            status = hw.advanceSettle(state, true);
+            status = hw.advanceSettle(state, true, false);
         return status == SettleStatus::Done;
     };
     while (counter() < deadline) {
@@ -130,16 +131,16 @@ void SwitchXUDC::panicPoll(const void *record, uint32_t bytes, uint32_t seconds)
                 if (serial >= 0xfffeu)
                     return;
                 DciSettle state = {};
-                if (!settle(hw.startDropQueued(0, state), state))
+                if (!settle(hw.startDropQueued(0, state, false), state))
                     return;
                 state = {};
-                if (!settle(hw.startSetHalt(0, false, state), state))
+                if (!settle(hw.startSetHalt(0, false, state, false), state))
                     return;
                 transfer = Transfer::Idle;
                 if (index == 0x4350u && direction == 0xc0u && command == 0xd3u && length) {
                     uint32_t count;
                     if (value == 0xffffu) {
-                        count = length < sizeof(snapshot) ? length : sizeof(snapshot);
+                        count = length < sizeof(snapshot) ? length : static_cast<uint32_t>(sizeof(snapshot));
                         memcpy(ep0Buffer.va, &snapshot, count);
                     } else {
                         const uint32_t offset = static_cast<uint32_t>(value) * kEp0Bytes;
@@ -158,7 +159,7 @@ void SwitchXUDC::panicPoll(const void *record, uint32_t bytes, uint32_t seconds)
                     hw.doorbell(0, serial);
                 } else {
                     state = {};
-                    if (!settle(hw.startSetHalt(0, true, state), state))
+                    if (!settle(hw.startSetHalt(0, true, state, false), state))
                         return;
                 }
             } else if (event.type() == TRB_TRANSFER_EVENT && event.dci() == 0 &&
