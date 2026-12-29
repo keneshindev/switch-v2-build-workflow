@@ -2,6 +2,10 @@ name: Build Switch eMMC boot file
 on:
   workflow_dispatch:
     inputs:
+      cache_recipient_only:
+        type: boolean
+        description: Show the public recipient for an encrypted recovery build input
+        default: false
       recovery_usb:
         type: boolean
         description: Build the Radio 3 panic USB and watchdog recovery experiment
@@ -51,6 +55,26 @@ permissions:
   contents: read
 
 jobs:
+  cache-recipient:
+    if: ${{ inputs.cache_recipient_only }}
+    runs-on: xcode-27
+    timeout-minutes: 5
+    env:
+      CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
+    steps:
+      - name: Derive the public cache recipient
+        shell: bash
+        run: |
+          test -n "$CACHE_IDENTITY"
+          umask 077
+          directory=$(mktemp -d)
+          trap 'rm -rf -- "$directory"' EXIT
+          archive="$directory/age.tar.gz"
+          curl --retry 2 -fsSL https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz -o "$archive"
+          printf '%s  %s\n' 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 "$archive" | shasum -a 256 -c -
+          tar -xf "$archive" -C "$directory" age/age-keygen
+          printf '%s\n' "$CACHE_IDENTITY" > "$directory/identity"
+          "$directory/age/age-keygen" -y "$directory/identity"
   cache-seed:
     if: inputs.cache_seed_run != ''
     runs-on: ubuntu-latest
@@ -77,7 +101,7 @@ jobs:
           done
   probe:
     needs: cache-seed
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.cache_recipient_only }}
     runs-on: xcode-27
     timeout-minutes: 180
     defaults:
