@@ -6,6 +6,10 @@ on:
         type: boolean
         description: Show the public recipient for an encrypted recovery build input
         default: false
+      reuse_recovery_trust:
+        type: boolean
+        description: Keep the checked existing userland trust metadata for a kernel-only recovery iteration
+        default: false
       recovery_usb:
         type: boolean
         description: Build the Radio 3 panic USB and watchdog recovery experiment
@@ -111,6 +115,7 @@ jobs:
       FLIGHT_RECORDER: ${{ inputs.flight_recorder }}
       SHUTDOWN_TRACE: ${{ inputs.shutdown_trace }}
       DEVELOPMENT_BOOTSTRAP: ${{ inputs.development_bootstrap }}
+      REUSE_RECOVERY_TRUST: ${{ inputs.reuse_recovery_trust }}
     steps:
       - uses: actions/checkout@v4
       - name: Prepare the probe source
@@ -145,6 +150,7 @@ jobs:
             [[ $ROOT_DRIVER == true && $SHUTDOWN_TRACE == true && $WARM_RESET_TRACE != true ]]
             python3 .github/recovery/prepare.py source
           fi
+          if [[ $REUSE_RECOVERY_TRUST == true ]]; then [[ $RECOVERY_USB == true ]]; fi
           git -C source diff --check
       - name: Select the available Xcode
         id: xcode
@@ -187,6 +193,23 @@ jobs:
           printf '%s  %s\n' 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876 "$archive" | shasum -a 256 -c -
           tar -xf "$archive" -C "$RUNNER_TEMP" age/age age/age-keygen
           printf 'recipient check\n' | "$RUNNER_TEMP/age/age" -r "$AGE_RECIPIENT" >/dev/null
+      - name: Open the checked existing userland trust metadata
+        if: ${{ inputs.reuse_recovery_trust }}
+        env:
+          CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
+        run: |
+          test -n "$CACHE_IDENTITY"
+          umask 077
+          identity=$(mktemp)
+          trap 'rm -f -- "$identity"' EXIT
+          printf '%s\n' "$CACHE_IDENTITY" > "$identity"
+          mkdir -p source/recovery_inputs
+          "$RUNNER_TEMP/age/age" -d -i "$identity" -o source/recovery_inputs/previous.trustcache \
+            .github/recovery/previous-trustcache.age
+          printf '%s  %s\n' 34168f030775a10f624c164cd7a5bb29430d6afccd598bb245f5d6e65e93e872 \
+            source/recovery_inputs/previous.trustcache | shasum -a 256 -c -
+          printf '%s\n' 'exports_files(["previous.trustcache"], visibility=["//visibility:public"])' \
+            > source/recovery_inputs/BUILD.bazel
       - name: Restore the encrypted kernel cache
         id: kernel-cache
         uses: actions/cache/restore@v6.1.0
@@ -283,6 +306,9 @@ jobs:
           if [[ '${{ inputs.recovery_usb }}' == true ]]; then
             flags+=(--disk_cache="$RUNNER_TEMP/kernel-cache" --experimental_disk_cache_gc_max_size=2G)
             flags+=(--show_progress --show_progress_rate_limit=60 --output_filter=.)
+          fi
+          if [[ $REUSE_RECOVERY_TRUST == true ]]; then
+            flags+=(--//boot:gpu_trustcache=//recovery_inputs:previous.trustcache)
           fi
           groups=emmc_probe
           if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then groups=+emmc_probe; fi

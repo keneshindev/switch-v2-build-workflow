@@ -89,6 +89,10 @@ replace(usb + 'SwitchXUDCEvents.cpp', 'void SwitchXUDC::setupEvent(const Event &
         return;
 #endif''')
 panic = 'diagnostics/switch/SwitchPanicSave.c'
+for name in ('SwitchPanicRetained.h', 'SwitchPanicRetainedSave.h'):
+    shutil.copyfile(assets / name, root / 'diagnostics/switch' / name)
+replace(panic, 'static void format_time(char *out, size_t bytes, uint64_t secs)',
+        '#if DEVELOPMENT || DEBUG\n#include "SwitchPanicRetainedSave.h"\n#endif\n\nstatic void format_time(char *out, size_t bytes, uint64_t secs)')
 replace(panic, '#define SCREEN_REBOOT_S   60u', '#define SCREEN_REBOOT_S   20u')
 replace(panic, '#define WATCHDOG_REBOOT_S 60u', '#define WATCHDOG_REBOOT_S 20u')
 replace(panic, 'void switch_panic_logged(void)\n{', '''#if DEVELOPMENT || DEBUG
@@ -100,6 +104,8 @@ void switch_panic_logged(void)
 replace(panic, '    if (!save_on || !region || !reboot_s)\n        return;', '''#if DEVELOPMENT || DEBUG
     if (save_on && region && switch_panic_usb_poll)
         switch_panic_usb_poll((const void *)(uintptr_t)region, REGION_BYTES, 15);
+    if (save_on && region)
+        switch_panic_retained_prepare();
 #endif
     if (!save_on || !region || !reboot_s)
         return;''')
