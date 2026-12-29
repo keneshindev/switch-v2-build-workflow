@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchXUDC.h"
+#include "../../kits/SwitchIdle/switch_idle.h"
 #include <pexpert/pexpert.h>
 #include <machine/machine_routines.h>
 
@@ -62,6 +63,8 @@ void SwitchXUDC::recoveryTest(void *, void *argument)
     IOSleep(1000);
     if (reinterpret_cast<uintptr_t>(argument) == 1)
         panic("SwitchRecovery: controlled panic for USB and retained-record test");
+    switch_idle_set_c7_paused(true);
+    IOSleep(100);
     switch_panic_save_watchdog(8);
     IOLog("SwitchRecovery: watchdog armed, disabling this CPU's interrupts\n");
     (void)ml_set_interrupts_enabled(FALSE);

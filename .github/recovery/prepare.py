@@ -40,6 +40,8 @@ for start, end in (('startSetHalt', 'halted'), ('startDropQueued', 'push')):
 shutil.copyfile(assets / 'SwitchXUDCPanic.cpp', root / usb / 'SwitchXUDCPanic.cpp')
 replace(usb + 'BUILD.bazel', '        "SwitchXUDCEvents.cpp",',
         '        "SwitchXUDCEvents.cpp",\n        "SwitchXUDCPanic.cpp",')
+replace(usb + 'BUILD.bazel', '        "kits/SwitchDT",',
+        '        "kits/SwitchDT",\n        "kits/SwitchIdle",')
 replace(usb + 'SwitchXUDC.h', 'public:\n    bool begin(IOService *provider, char *why, size_t whySize);', '''#if DEVELOPMENT || DEBUG
     thread_call_t recoveryTestCall = nullptr;
     bool recoveryTestRequested = false;
