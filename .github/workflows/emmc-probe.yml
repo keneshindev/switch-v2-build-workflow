@@ -258,6 +258,7 @@ jobs:
           flags+=(--jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
           if [[ '${{ inputs.recovery_usb }}' == true ]]; then
             flags+=(--disk_cache="$RUNNER_TEMP/kernel-cache" --experimental_disk_cache_gc_max_size=2G)
+            flags+=(--show_progress --show_progress_rate_limit=60 --output_filter=.)
           fi
           groups=emmc_probe
           if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then groups=+emmc_probe; fi
