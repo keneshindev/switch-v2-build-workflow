@@ -101,8 +101,8 @@ void SwitchXUDC::panicPoll(const void *record, uint32_t bytes, uint32_t seconds)
 {
     if (!record || !bytes || bytes > 0x200000u || !seconds || seconds > 15u ||
         !onBus || asleep || suspended || hostOwnsPort || stopping || speed == kSpeedNone ||
-        __atomic_load_n(&hw.systemError.seen, __ATOMIC_ACQUIRE) || draining || stage != Stage::Idle ||
-        ep0Count || dciSettles[0].active() || !ep0Buffer.va || !hw.ringReady(0))
+        __atomic_load_n(&hw.systemError.seen, __ATOMIC_ACQUIRE) || draining ||
+        dciSettles[0].active() || !ep0Buffer.va || !hw.ringReady(0))
         return;
     const uint64_t deadline = counter() + frequency() * seconds;
     const Snapshot snapshot = {0x31505753u, 1, bytes, kEp0Bytes, counter(), crc32(0, record, bytes), 0};
