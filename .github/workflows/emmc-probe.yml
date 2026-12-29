@@ -199,6 +199,29 @@ jobs:
             --disk_cache="$RUNNER_TEMP/kernel-cache" \
             --experimental_disk_cache_gc_max_size=2G \
             //kernel:kernel_unprelinked
+      - name: Restore the encrypted recovery package cache
+        id: recovery-package-cache
+        if: ${{ inputs.recovery_usb }}
+        continue-on-error: true
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/recovery-package-cache.tar.gz.age
+          key: recovery-package-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-${{ github.sha }}
+          restore-keys: recovery-package-v1-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ hashFiles('source/.bazelversion') }}-
+      - name: Open the encrypted recovery package cache
+        if: ${{ inputs.recovery_usb && steps.recovery-package-cache.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
+        run: |
+          archive="$RUNNER_TEMP/recovery-package-cache.tar.gz.age"
+          if [[ ! -s $archive || -z $CACHE_IDENTITY ]]; then exit 0; fi
+          umask 077
+          identity=$(mktemp)
+          trap 'rm -f -- "$identity"' EXIT
+          printf '%s\n' "$CACHE_IDENTITY" > "$identity"
+          "$RUNNER_TEMP/age/age" -d -i "$identity" "$archive" |
+            gzip -dc | tar -xf - -C "$RUNNER_TEMP/kernel-cache"
       - name: Encrypt the kernel cache
         id: seal-cache
         if: ${{ !cancelled() && steps.kernel-cache.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true' }}
@@ -233,6 +256,9 @@ jobs:
           flags=(--config=release)
           if [[ $FLIGHT_RECORDER == true ]]; then flags+=(--//kernel:recorder); fi
           flags+=(--jobs=4 --noshow_progress --output_filter='^$' --strategy=BootstrapSources=local --strategy=BootstrapPayload=local)
+          if [[ '${{ inputs.recovery_usb }}' == true ]]; then
+            flags+=(--disk_cache="$RUNNER_TEMP/kernel-cache" --experimental_disk_cache_gc_max_size=2G)
+          fi
           groups=emmc_probe
           if [[ $DEVELOPMENT_BOOTSTRAP == true ]]; then groups=+emmc_probe; fi
           bazelisk --output_user_root="$RUNNER_TEMP/bazel" build "${flags[@]}" \
@@ -241,6 +267,32 @@ jobs:
           test -n "$probe"
           test -s "$probe"
           cp "$probe" "$RUNNER_TEMP/bl33.bin"
+      - name: Encrypt the recovery package cache
+        id: seal-recovery-package-cache
+        if: ${{ !cancelled() && inputs.recovery_usb && steps.recovery-package-cache.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          CACHE_IDENTITY: ${{ secrets.EMMC_BUILD_CACHE_IDENTITY }}
+        run: |
+          if [[ -z $CACHE_IDENTITY ]]; then exit 0; fi
+          size_kib=$(du -sk "$RUNNER_TEMP/kernel-cache" | awk '{print $1}')
+          if ((size_kib == 0 || size_kib > 2621440)); then exit 0; fi
+          umask 077
+          identity=$(mktemp)
+          trap 'rm -f -- "$identity"' EXIT
+          printf '%s\n' "$CACHE_IDENTITY" > "$identity"
+          recipient=$("$RUNNER_TEMP/age/age-keygen" -y "$identity")
+          tar -cf - -C "$RUNNER_TEMP/kernel-cache" . | gzip -1 |
+            "$RUNNER_TEMP/age/age" -r "$recipient" -o "$RUNNER_TEMP/recovery-package-cache.new"
+          mv "$RUNNER_TEMP/recovery-package-cache.new" "$RUNNER_TEMP/recovery-package-cache.tar.gz.age"
+          echo 'save=true' >> "$GITHUB_OUTPUT"
+      - name: Save the encrypted recovery package cache
+        if: ${{ !cancelled() && steps.seal-recovery-package-cache.outputs.save == 'true' && steps.recovery-package-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ${{ runner.temp }}/recovery-package-cache.tar.gz.age
+          key: ${{ steps.recovery-package-cache.outputs.cache-primary-key }}
       - name: Encrypt the diagnostic boot file
         env:
           AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
